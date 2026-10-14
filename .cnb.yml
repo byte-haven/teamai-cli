@@ -1,52 +1,37 @@
 # 上游同步流水线（本仓是 GitHub Tencent/teamai-cli 的 fork）。
 #
-# 与 .coding-ci.yaml 的分工：
-#   .cnb.yml        —— CNB 平台（本仓所在平台）的流水线，本文件只放同步
-#   .coding-ci.yaml —— 自建/历史 CI（lint / build / e2e / publish），保持原样
+# 上游的 .github/workflows 只在 GitHub 上生效，本仓不会因此得到任何更新，
+# 所以需要一条流水线主动把上游带回来。触发方式两种，覆盖「定期」与「随时」：
 #
-# 上游有 50+ 个提交的差距，同步必然是非快进的，因此用 fast-forward-only 推。
-# 若本仓 main 有自己的提交（例如这个同步配置本身），ff-only 会失败并留下
-# 一条失败的构建——这正是想要的信号：交给人工 rebase，不做自动覆盖。
-upstream_url: &upstream_url https://github.com/Tencent/teamai-cli.git
+#   sync-upstream         定时，挂在 main 下（定时任务不支持 glob，必须写死分支）
+#   sync-upstream-manual  手动，挂在 $ 下（仓库级事件归位），由 .cnb/web_trigger.yml
+#                         的按钮触发，任意分支详情页都能点
+#
+# 同步逻辑收在 scripts/sync-upstream.sh：流水线只负责配好 Git 身份和回写凭据。
+# 与 .coding-ci.yaml 的分工：本文件只管上游同步，.coding-ci.yaml 保持原样。
 
 main:
-  # 每天 04:00（Asia/Shanghai）同步一次上游 main
-  "crontab: 0 4 * * *":
-    - name: sync-from-upstream
+  # 每天 00:00 UTC（北京时间 08:00）同步一次上游 main。
+  # 想改成每周一次：把表达式换成 "crontab: 0 0 * * 1"。
+  "crontab: 0 0 * * *":
+    - name: sync-upstream
+      # 上游公开时 GITHUB_TOKEN 可省。若将来上游转私有、或想提高 API 限额，
+      # 在密钥仓库里放一份 secret.yml（内含 GITHUB_TOKEN），再把下面的 imports
+      # 指向它；密钥不落盘，只在本次 fetch 生效。
+      # imports:
+      #   - https://cnb.cool/<secret-repo-slug>/-/blob/main/sync-upstream.yml
       stages:
-        - name: fetch upstream and fast-forward main
-          script: |
-            set -eu
-
-            git config user.name  "teamai-sync"
-            git config user.email "teamai-sync@cnb.cool"
-
-            # 上游是公开仓库，只读，不需要凭据。
-            git remote add upstream "$UPSTREAM_URL" 2>/dev/null \
-              || git remote set-url upstream "$UPSTREAM_URL"
-            git fetch --verbose upstream "refs/heads/main:refs/remotes/upstream/main"
-
-            BEHIND=$(git rev-list --count HEAD..upstream/main)
-            if [ "$BEHIND" = "0" ]; then
-              echo "Already up to date with upstream/main, nothing to do."
-              exit 0
-            fi
-
-            AHEAD=$(git rev-list --count upstream/main..HEAD)
-            echo "Upstream/main is $BEHIND commit(s) ahead, local is $AHEAD commit(s) ahead."
-
-            # 本地有独有提交时必然分叉，ff-only 会拒绝——不自动覆盖，报错走人。
-            if [ "$AHEAD" != "0" ]; then
-              echo "ERROR: local main has $AHEAD commit(s) not in upstream/main." >&2
-              echo "Refusing to force-push and discard them; rebase manually." >&2
-              exit 1
-            fi
-
-            git merge --ff-only upstream/main
-            git log --oneline -1
-
-            # CNB_TOKEN 由流水线注入，作用域限于本仓，用于 push 回 main。
-            git push origin "HEAD:refs/heads/main"
-            echo "Synced main to $(git rev-parse --short HEAD)."
+        - name: sync upstream main into this repo
+          script: ./scripts/sync-upstream.sh
       env:
-        UPSTREAM_URL: *upstream_url
+        UPSTREAM_REPO: https://github.com/Tencent/teamai-cli.git
+
+$:
+  # 仓库级事件归位在 $ 下：分支详情页的「同步上游」按钮，随时补跑一次。
+  web_trigger_sync_upstream:
+    - name: sync-upstream-manual
+      stages:
+        - name: sync upstream main into this repo
+          script: ./scripts/sync-upstream.sh
+      env:
+        UPSTREAM_REPO: https://github.com/Tencent/teamai-cli.git
