@@ -22,7 +22,7 @@ import {
 } from './utils/fs.js';
 import { getHandler } from './resources/index.js';
 import {
-  CODEX_TOOL, codexSkillConflictLine, resolveSkillDestination, skillOrigin, skillTargetForTool,
+  CODEX_TOOL, codexSkillConflictLine, resolveSkillDestination, skillOrigin, skillTargetsFor,
 } from './resources/skills.js';
 import {
   deliveredSkillFiles, describeKeptEntry, describeMembersLink, describeSkippedLink, holdsGitDir, holdsNonRegular, isLink, isTeamaiSkillCopy,
@@ -91,6 +91,24 @@ function getSourceRepoCacheDir(source: SourceConfig): string {
 
 function getSourceRepoDir(source: SourceConfig): string {
   return path.join(getSourceRepoCacheDir(source), 'repo');
+}
+
+/** A source installation record, with the team checkout it was written for: null when it names none or cannot be read. */
+export interface InstallationRecord { path: string; teamCheckout: string | null }
+
+/** Every source's installation records. */
+export async function listInstallationRecords(): Promise<InstallationRecord[]> {
+  const records: InstallationRecord[] = [];
+  for (const sourceName of await listSourceNames()) {
+    const installationsDir = path.join(getSourceDir(sourceName), 'installations');
+    for (const file of await listFiles(installationsDir)) {
+      if (!file.endsWith('.json')) continue;
+      const manifestPath = path.join(installationsDir, file);
+      const manifest = await readSourceManifest(manifestPath).catch(() => null);
+      records.push({ path: manifestPath, teamCheckout: typeof manifest?.teamCheckout === 'string' ? manifest.teamCheckout : null });
+    }
+  }
+  return records;
 }
 
 export function getSourceManifestPath(sourceName: string, localConfig: LocalConfig): string {
@@ -875,7 +893,9 @@ async function pullSingleSource(
     let codexSkillsPath: string | undefined;
     let conflictingPath: string | undefined;
     let conflictingRecord: string | undefined;
-    for (const [tool, toolPath] of Object.entries(scopedToolPaths(teamConfig, localConfig))) {
+    const toolPaths = scopedToolPaths(teamConfig, localConfig);
+    const skillTarget = skillTargetsFor(toolPaths, localConfig);
+    for (const [tool, toolPath] of Object.entries(toolPaths)) {
       if (isAgentExcluded(localConfig, tool)) continue;
       let membersShared = false;
       const ownsShared = async (shared: string): Promise<boolean> => {
@@ -883,7 +903,7 @@ async function pullSingleSource(
         membersShared = !owns;
         return owns;
       };
-      const target = await skillTargetForTool(tool, toolPath.skills, localConfig, skill.name, ownsShared);
+      const target = await skillTarget({ tool, skillName: skill.name, ownsShared });
       if (!target || !toolPath.skills) continue;
       if (membersShared) log.warn(codexSkillConflictLine(skill.name, toolPath.skills));
       const destination = await resolveSourceCopyDestination(target);

@@ -1,6 +1,6 @@
 import { lstat, readdir, realpath } from 'node:fs/promises';
 import path from 'node:path';
-import { autoDetectInit, loadLocalConfig, loadStateForScope, resolveMemberToolRoots, saveLocalConfig, saveLocalConfigForScope, saveStateForScope, UnreadableProjectConfigError, detectProjectConfig } from './config.js';
+import { autoDetectInit, loadLocalConfig, loadStateForScope, readConfigFrom, resolveMemberToolRoots, saveLocalConfig, saveLocalConfigForScope, saveStateForScope, UnreadableProjectConfigError, detectProjectConfig } from './config.js';
 import { createDeliveryRecorder, deliveredOwner, deliveredOwnerElsewhere } from './git-exclude-delivered.js';
 import { gitExcludeFile, gitTracks, MCP_EXCLUDE_OWNER, realFilePath, remove as removeGitExclude, stateHomeRecord, type GitExcludeFileRemoval } from './git-exclude.js';
 import {
@@ -8,6 +8,7 @@ import {
   stopCodexTeamHookDispatch, teamHookHistory, canonicalProjectRoot, getToolCheckouts, unregisterCheckoutFromSharedManifest,
   type MainCheckoutHooks, type SharedHooksManifest, type TeamHookHistory,
 } from './hooks.js';
+import { codexTeamHookIndexPath } from './codex-team-hooks.js';
 import {
   removeOpenClawHooks,
   removeOpenClawHookEntry,
@@ -30,6 +31,7 @@ import {
   getDataHome,
   getTeamaiHome,
   getManagedHooksPath,
+  getUserManagedHooksPath,
   legacyManagedHooksPath,
   isAgentExcluded,
   isSelfMode,
@@ -46,6 +48,7 @@ import {
   type LocalConfig,
   type Scope,
   type ManagedMcpManifest,
+  installScopeName,
 } from './types.js';
 import { BUILTIN_RULE_NAMES, TEAMAI_CONTEXT_RULE_NAME } from './builtin-rules.js';
 import { isLegacyCursorRuleFile, keptLegacyCopiesWarning, ruleStemFromFilename, usesMdcRules, type InstructionBlock, type LegacyRuleDir } from './resources/rule-format.js';
@@ -67,7 +70,7 @@ import {
 } from './builtin-skills.js';
 import { getHermesHome } from './hermes-home.js';
 import { CODEX_TOOL_IDS } from './utils/tool-names.js';
-import { CODEX_TOOL, SHARED_AGENT_SKILLS_PATH, skillOrigin } from './resources/skills.js';
+import { allowsSkillDirectory, CODEX_TOOL, describeOutsideSkillLink, SHARED_AGENT_SKILLS_PATH, skillOrigin } from './resources/skills.js';
 import { describeKeptDir, describeMembersDirLeft, isLink, keepsTrackedCopy, ownsSkillDir, teamaiSkillFiles } from './resources/delivered-copies.js';
 import { clearInstructionFile, instructionTargetFile, readsTeamRulesFromFile, retiredInstructionFiles, resolveInstructionTargets, userRulesFile } from './instruction-targets.js';
 import {
@@ -89,9 +92,9 @@ import { listQueuesIn } from './utils/pending-learnings.js';
 import { log } from './utils/logger.js';
 import { askConfirmation } from './utils/prompt.js';
 import { getUserHome } from './utils/home.js';
-import { listWorktrees } from './utils/git.js';
+import { gitCommonDir, listWorktrees } from './utils/git.js';
 import {
-  detectShellProfile,
+  envLoaderProfiles,
   findEnvBlockFor,
   SHELL_PROFILE_CANDIDATE_NAMES,
 } from './utils/shell-profile.js';
@@ -148,6 +151,10 @@ interface RemovalPlan {
   mcpServers: string[];
   /** Shell profile paths carrying a teamai env block (usually one, but see #682/#693). */
   shellProfiles: string[];
+  /** The project scope to take out of the env loader's registry (#1018); null for the user scope. */
+  envScope: LocalConfig | null;
+  /** Whether no other scope needs the env loader, so its profile block, script and registry go too. */
+  shouldRemoveEnvLoader: boolean;
   /** Docs directory (null if doesn't exist). */
   docsDir: string | null;
   /** The team clone, whose history proves a doc in `docsDir` teamai's (#993). */
@@ -171,7 +178,7 @@ interface RemovalPlan {
   /** This project's checkouts, live by record or listed by git (every recorded root when git cannot list them all). */
   checkouts: string[];
   /** teamai's git hook in the project repository: config sections and hook scripts holding its block. */
-  gitHook: { repoDir: string; entries: string[] } | null;
+  gitHook: { repoDir: string; entries: string[]; checkouts?: string[] } | null;
   /** The .teamai home directory path. */
   teamaiHome: string;
   /** Whether teamaiHome exists on disk. */
@@ -181,6 +188,8 @@ interface RemovalPlan {
    * it, each with how many it holds; empty when teamaiHome stays.
    */
   unpublishedQueues: Array<{ dir: string; count: number }>;
+  /** What a user-scope removal of teamaiHome leaves for the projects still set up on this machine (#1025). */
+  keptForProjects: KeptForProjects;
   /** Whether shared resources (docs / ~/.teamai / shell profile) are part of this removal. */
   includeShared: boolean;
   /** Whether this removal targets Hermes (clears its SOUL.md block + config.yaml hook). */
@@ -457,13 +466,17 @@ async function discoverToolResources(
   // (a) Hooks — settings.json / hooks.json
   if (toolPath.hooks) {
     const hooksPath = path.join(baseDir, toolPath.hooks);
+    const teamOnly = tool === 'copilot' && scope === 'project';
+    // A project's Copilot file holds only team hooks, so lost records leave no marker behind (#993).
     if (await pathExists(hooksPath)
       && (await hasTeamaiHooks(hooksPath, tool, standaloneHookManifestPath)
-        || isEmptyHooksResidue(await readJson<Record<string, unknown>>(hooksPath)))) {
+        || isEmptyHooksResidue(await readJson<Record<string, unknown>>(hooksPath))
+        || await hasUnrecordedTeamHooks(hooksPath, tool, { teamHookHistory: hookTargets[0]?.teamHookHistory, teamOnly }))) {
       res.hookFiles.push({
         path: hooksPath,
         tool,
         manifestPath: standaloneHookManifestPath,
+        ...(teamOnly ? { teamOnly } : {}),
       });
     }
   } else if (tool === 'dsh') {
@@ -625,19 +638,19 @@ async function discoverToolResources(
   if (toolPath.skills) {
     // Skills root → the base the link guard starts from.
     const configuredSkills = path.join(baseDir, toolPath.skills);
-    const skillRoots = new Map([[configuredSkills, skillsGuardBase(scopeRoot, configuredSkills)]]);
+    const skillRoots = new Map([[configuredSkills, await skillsGuardBase(scopeRoot, configuredSkills)]]);
     // OpenClaw and Hermes receive skills where team sync and the stub put them
     // (`skillsDirForTool`): the workspace, and HERMES_HOME.
     if (tool === 'openclaw') {
       const workspaceDir = await resolveOpenclawWorkspaceDir();
       if (workspaceDir) {
         const workspaceSkills = path.join(workspaceDir, 'skills');
-        skillRoots.set(workspaceSkills, skillsGuardBase(scopeRoot, workspaceSkills));
+        skillRoots.set(workspaceSkills, await skillsGuardBase(scopeRoot, workspaceSkills));
       }
     }
     if (tool === 'hermes') {
       const hermesSkills = path.join(getHermesHome(), 'skills');
-      skillRoots.set(hermesSkills, skillsGuardBase(scopeRoot, hermesSkills));
+      skillRoots.set(hermesSkills, await skillsGuardBase(scopeRoot, hermesSkills));
     }
     // `resolveSkillDestination` writes Codex's copy into the shared
     // .agents/skills root when teamai's copy already lives there, so uninstall
@@ -645,7 +658,7 @@ async function discoverToolResources(
     // does. Codex only: another tool's pass must not reach into it.
     if (tool === CODEX_TOOL) {
       const sharedSkills = path.join(baseDir, SHARED_AGENT_SKILLS_PATH);
-      skillRoots.set(sharedSkills, skillsGuardBase(scopeRoot, sharedSkills));
+      skillRoots.set(sharedSkills, await skillsGuardBase(scopeRoot, sharedSkills));
     }
     // A team skill's name is no proof: only teamai's copies go (#993).
     for (const [skillsDir, rootBase] of skillRoots) {
@@ -654,6 +667,11 @@ async function discoverToolResources(
         for (const dir of dirs) {
           if (!teamSkillNames.has(dir)) continue;
           const skillDir = path.join(skillsDir, dir);
+          // Delivery's rule: a root linked out of the checkout is not deleted through.
+          if (!await allowsSkillDirectory(rootBase, skillDir, { keepSkillLink: true })) {
+            res.keptSkillDirs.push(describeOutsideSkillLink(skillDir));
+            continue;
+          }
           if (await ownsSkill(skillDir, dir, tool)) {
             res.skillDirs.push({ dir: skillDir, baseDir: rootBase });
             continue;
@@ -716,10 +734,132 @@ async function discoverToolResources(
   return res;
 }
 
+/** A project still set up on this machine: its partition, and how the member is told of it. */
+interface KeptProject { dataHome: string; name: string }
+
+interface KeptForProjects { projects: KeptProject[]; paths: string[] }
+
+/**
+ * What a user-scope uninstall, or one that finds no configuration, leaves
+ * under ~/.teamai for the projects still set up on this machine (#1025), so
+ * `teamai uninstall` in each still finds its config and removes what it
+ * installed: each partition holding a config or registered with the env
+ * loader (#1018), and the shared files those projects' own pull, uninstall,
+ * doctor and shells read.
+ * A shared file goes only when no kept project can need it: a config that
+ * does not parse still makes a project (as in rules.ts), and one whose team
+ * checkouts cannot all be known keeps every shared file it could need.
+ */
+async function keptForProjects(): Promise<KeptForProjects> {
+  const { projectsRootDir, readAnchorFile } = await import('./utils/partition.js');
+  const { envLoaderFilesForProjects } = await import('./resources/env-loader.js');
+  // A project the env loader still routes shells to keeps its env.sh, the loader and the registry (#1018).
+  const envLoader = await envLoaderFilesForProjects();
+  const projects: KeptProject[] = [];
+  const readers: Array<LocalConfig[] | null> = [];
+  const partitions = (await listDirs(projectsRootDir())).map((dir) => path.join(projectsRootDir(), dir));
+  for (const dataHome of new Set([...partitions, ...envLoader.partitions])) {
+    const hasConfig = await pathExists(path.join(dataHome, 'config.yaml'));
+    if (!hasConfig && !(envLoader.partitions.includes(dataHome) && await pathExists(dataHome))) continue;
+    const anchor = await readAnchorFile(dataHome);
+    const hasCheckout = !!anchor && await pathExists(anchor);
+    // No checkout to run `teamai uninstall` in: the member deletes it, never this guess.
+    projects.push({ dataHome, name: hasCheckout ? anchor : `${dataHome} (checkout ${anchor ?? 'unknown'} missing: delete it by hand)` });
+    // One with no config reads no team's shared files.
+    if (hasConfig) readers.push(await teamReadersOf(dataHome, anchor));
+  }
+  if (projects.length === 0) return { projects, paths: envLoader.files };
+  const shared = [
+    getUserManagedHooksPath(),
+    codexTeamHookIndexPath(),
+    ...await secretsFor(readers),
+    ...await sourceRecordsFor(readers),
+  ];
+  const present = [];
+  for (const file of shared) if (await pathExists(file)) present.push(file);
+  return { projects, paths: [...envLoader.files, ...projects.map((project) => project.dataHome), ...present] };
+}
+
+/** Name the projects a removal of ~/.teamai keeps, and the shared files kept for them. */
+function printKeptForProjects({ projects, paths }: KeptForProjects): void {
+  if (projects.length === 0) return;
+  console.log('   Kept for the projects still set up on this machine (run `teamai uninstall` in each):');
+  for (const { name } of projects) console.log(`     ${name}`);
+  const dataHomes = new Set(projects.map(({ dataHome }) => dataHome));
+  const shared = paths.filter((kept) => !dataHomes.has(kept));
+  if (shared.length > 0) console.log('   and the shared files they read:');
+  for (const file of shared) console.log(`     ${file}`);
+  console.log('');
+}
+
+/**
+ * The configs the project in `dataHome` reads its team with: one per checkout
+ * in self mode, where each checkout's own `.teamai` is the team checkout.
+ * Null when they cannot all be known: the config does not parse, or a
+ * self-mode project names no checkout that git can list the others from.
+ */
+async function teamReadersOf(dataHome: string, anchor: string | null): Promise<LocalConfig[] | null> {
+  const read = (root: string): Promise<LocalConfig | null> => readConfigFrom(dataHome, root, undefined, undefined, { selfHeal: false });
+  const config = await read(anchor ?? dataHome);
+  if (config === null || config.repo.kind !== 'self') return config && [config];
+  if (!anchor || !await gitCommonDir(anchor)) return null;
+  const checkouts = await projectCheckouts(config).catch(() => null);
+  if (checkouts === null) return null;
+  const configs = [config];
+  for (const root of checkouts) {
+    const checkoutConfig = await read(root);
+    if (checkoutConfig === null) return null;
+    configs.push(checkoutConfig);
+  }
+  return configs;
+}
+
+/**
+ * The secret stores the projects with `readers` read: each team's values, and
+ * the machine's unless every team checkout can be read and declares no secret.
+ * One whose readers or declarations cannot be known keeps them all.
+ */
+async function secretsFor(readers: ReadonlyArray<LocalConfig[] | null>): Promise<string[]> {
+  const { getMachineSecretsPath, getTeamSecretsPath } = await import('./secret-store.js');
+  const { declaredSecretKeys, resolveSecretDeclarations } = await import('./resources/secrets.js');
+  const kept = new Set<string>();
+  for (const configs of readers) {
+    if (configs === null) return [path.dirname(getMachineSecretsPath())];
+    for (const config of configs) {
+      kept.add(getTeamSecretsPath(config));
+      // A checkout gone, or an empty folder left by an unmounted one, reads as
+      // declaring nothing, which proves nothing: only its teamai.yaml shows it is there.
+      const isReadable = !!await readFileSafe(path.join(config.repo.localPath, 'teamai.yaml'));
+      const keys = isReadable ? await resolveSecretDeclarations(config).then(declaredSecretKeys, () => null) : null;
+      if (keys === null || keys.size > 0) kept.add(getMachineSecretsPath());
+    }
+  }
+  return [...kept];
+}
+
+/**
+ * The source installation records the projects with `readers` pull with:
+ * those written for their team checkouts, and any that cannot be read. One
+ * whose readers cannot be known keeps them all.
+ */
+async function sourceRecordsFor(readers: ReadonlyArray<LocalConfig[] | null>): Promise<string[]> {
+  const { listInstallationRecords } = await import('./source.js');
+  const records = await listInstallationRecords();
+  const teamCheckouts = new Set<string>();
+  for (const configs of readers) {
+    if (configs === null) return records.map((record) => record.path);
+    for (const config of configs) teamCheckouts.add(path.resolve(config.repo.localPath));
+  }
+  return records
+    .filter(({ teamCheckout }) => teamCheckout === null || teamCheckouts.has(path.resolve(teamCheckout)))
+    .map((record) => record.path);
+}
+
 async function buildRemovalPlan(
   localConfig: LocalConfig,
   teamConfig: TeamaiConfig,
   agentFilter?: string,
+  siblingCheckouts = !agentFilter,
 ): Promise<RemovalPlan> {
   const baseDir = resolveBaseDir(localConfig);
   const teamaiHome = getDataHome(localConfig);
@@ -816,13 +956,11 @@ async function buildRemovalPlan(
   // The project's Claude and Codex team hooks, in the main checkout (#955).
   const mainCheckout = await resolveMainCheckoutHooks(localConfig, teamConfig.toolPaths);
   const mainCheckouts = mainCheckout ? [mainCheckout] : [];
-  // A bare anchor has no shared checkout file. Uninstall removes the shared
-  // data home, so collect every live workspace's hooks before deleting ownership.
-  if (mainCheckout?.worktreeScoped) {
-    for (const root of await listWorktrees(localConfig.projectRoot!)) {
-      if (root === mainCheckout.root) continue;
+  // Shared partitions also cover submodule clones with distinct Git common dirs.
+  if (mainCheckout && localConfig.projectRoot && siblingCheckouts) {
+    for (const root of await projectCheckouts(localConfig)) {
       const target = await resolveMainCheckoutHooks({ ...localConfig, projectRoot: root }, teamConfig.toolPaths);
-      if (target?.worktreeScoped) mainCheckouts.push(target);
+      if (target && !mainCheckouts.some((existing) => existing.root === target.root)) mainCheckouts.push(target);
     }
   }
   for (const target of mainCheckouts) {
@@ -889,6 +1027,17 @@ async function buildRemovalPlan(
         globalAdapters,
       ),
     );
+  }
+
+  // A project uninstall leaves Copilot's shared built-ins available to other projects.
+  if (localConfig.scope === 'project' && primaryHookScope.scope === 'user') {
+    const userConfig = { ...localConfig, scope: primaryHookScope.scope };
+    const hooks = hookToolPaths.copilot?.hooks;
+    const res = perTool.get('copilot');
+    if (hooks && res) {
+      const file = path.join(resolveToolBaseDir('copilot', userConfig), hooks);
+      if (await pathExists(file) && await hasTeamaiHooks(file, 'copilot')) res.keptGlobal.push(file);
+    }
   }
 
   // A team rule's or agent's name is no proof (#993): a copy goes only when it
@@ -1031,6 +1180,8 @@ async function buildRemovalPlan(
     toolsToMerge = [...perTool.keys()];
     includeShared = true;
   }
+  // Read before anything is deleted: what the projects still set up need stays.
+  const projectsKept = includeShared && globalAdapters ? await keptForProjects() : { projects: [], paths: [] };
 
   const plan: RemovalPlan = {
     sharedRetentionOnly: false,
@@ -1055,6 +1206,8 @@ async function buildRemovalPlan(
     agentFiles: [],
     mcpServers: [],
     shellProfiles: [],
+    envScope: null,
+    shouldRemoveEnvLoader: false,
     docsDir: null,
     teamRepoPath: localConfig.repo.localPath,
     gitExcludes: new Map(),
@@ -1067,7 +1220,10 @@ async function buildRemovalPlan(
     gitHook: null,
     teamaiHome,
     teamaiHomeExists: includeShared && await pathExists(teamaiHome),
-    unpublishedQueues: includeShared ? await listQueuesIn(teamaiHome) : [],
+    unpublishedQueues: includeShared
+      ? (await listQueuesIn(teamaiHome)).filter(({ dir }) => !projectsKept.paths.some((keptPath) => dir.startsWith(keptPath + path.sep)))
+      : [],
+    keptForProjects: projectsKept,
     includeShared,
     hermesCleanup: globalAdapters && toolsToMerge.includes('hermes'),
     scope: localConfig.scope,
@@ -1205,18 +1361,22 @@ async function buildRemovalPlan(
     // load" check: a legacy block written by a pre-#661/#682 CLI (raw
     // backslashes, or the MSYS drive form) still belongs to this scope and
     // still has to be found and removed, even though it never worked.
-    const configuredProfilePath = teamConfig.sharing.env.shellProfilePath
-      ? expandHome(teamConfig.sharing.env.shellProfilePath)
-      : await detectShellProfile();
+    // One loader block serves every scope (#1018): it goes with the last one.
+    const { envLoaderPath, isLastEnvScope } = await import('./resources/env-loader.js');
+    const override = teamConfig.sharing.env.shellProfilePath;
     const home = getUserHome();
     const envShPath = path.join(getDataHome(localConfig), 'env.sh');
     const candidateProfilePaths = Array.from(new Set([
-      configuredProfilePath,
+      ...(await envLoaderProfiles(override, envLoaderPath())).paths,
+      ...override ? [expandHome(override)] : [],
       ...SHELL_PROFILE_CANDIDATE_NAMES.map((name) => path.join(home, name)),
     ]));
+    plan.envScope = localConfig;
+    plan.shouldRemoveEnvLoader = await isLastEnvScope(localConfig);
     for (const candidate of candidateProfilePaths) {
       const profileContent = await readFileSafe(candidate);
-      if (profileContent && findEnvBlockFor(profileContent, envShPath)) {
+      if (profileContent && (findEnvBlockFor(profileContent, envShPath)
+        || (plan.shouldRemoveEnvLoader && findEnvBlockFor(profileContent, envLoaderPath())))) {
         plan.shellProfiles.push(candidate);
       }
     }
@@ -1258,8 +1418,19 @@ async function buildRemovalPlan(
       // (h) teamai's git hook, in the config every worktree shares.
       if (localConfig.projectRoot) {
         const { removeGitHook } = await import('./git-hook.js');
-        const entries = await removeGitHook(localConfig.projectRoot, { dryRun: true }).catch(() => []);
-        if (entries.length > 0) plan.gitHook = { repoDir: localConfig.projectRoot, entries };
+        const checkouts: string[] = [];
+        const seen = new Set<string>();
+        const entries = new Set<string>();
+        for (const root of plan.checkouts) {
+          const common = await gitCommonDir(root);
+          if (!common || seen.has(common)) continue;
+          seen.add(common);
+          const owned = await removeGitHook(root, { dryRun: true }).catch(() => []);
+          if (owned.length === 0) continue;
+          checkouts.push(root);
+          for (const entry of owned) entries.add(entry);
+        }
+        if (checkouts.length > 0) plan.gitHook = { repoDir: checkouts[0], entries: [...entries], checkouts };
       }
     }
   }
@@ -1297,7 +1468,7 @@ function isPlanEmpty(plan: RemovalPlan): boolean {
 
 function printSummary(plan: RemovalPlan, agentFilter?: string): void {
   console.log('');
-  console.log(`⚠  Uninstalling ${plan.scope} scope — ${plan.teamaiHome}`);
+  console.log(`⚠  Uninstalling ${installScopeName(plan.scope)} scope — ${plan.teamaiHome}`);
   if (agentFilter) {
     const sharedNote = plan.includeShared
       ? ' (last tool — shared resources removed too)'
@@ -1431,7 +1602,7 @@ function printSummary(plan: RemovalPlan, agentFilter?: string): void {
   }
 
   if (plan.gitHook) {
-    console.log(`   Git hook in ${plan.gitHook.repoDir} (teamai's entries and blocks):`);
+    console.log(`   Git hook in ${(plan.gitHook.checkouts ?? [plan.gitHook.repoDir]).join(', ')} (teamai's entries and blocks):`);
     for (const entry of plan.gitHook.entries) console.log(`     ${entry}`);
     console.log('');
   }
@@ -1441,6 +1612,8 @@ function printSummary(plan: RemovalPlan, agentFilter?: string): void {
     console.log(`     ${plan.teamaiHome}/`);
     console.log('');
   }
+
+  if (plan.teamaiHomeExists) printKeptForProjects(plan.keptForProjects);
 
   if (plan.unpublishedQueues.length > 0) {
     console.log('⚠  Learnings not published yet, deleted with the home directory:');
@@ -1638,7 +1811,11 @@ async function planHomeGitExcludeBlocks(home: string): Promise<HomeGitExcludeBlo
       for (const file of Object.values(state?.gitExcludeFiles ?? {}).flat()) files.add(file);
       for (const { root } of Object.values(state?.lastPullByWorkspace ?? {})) if (root) candidates.add(root);
       const anchor = dataHome === home ? null : await readAnchorFile(dataHome);
-      if (anchor) candidates.add(anchor);
+      if (anchor) {
+        const { checkoutForProjectAnchor } = await import('./utils/git.js');
+        const checkout = await checkoutForProjectAnchor(anchor);
+        if (checkout) candidates.add(checkout);
+      }
     }
   } catch (e) {
     log.warn(`Could not read where teamai's git exclude blocks are: ${(e as Error).message}`);
@@ -1661,17 +1838,21 @@ async function planHomeGitExcludeBlocks(home: string): Promise<HomeGitExcludeBlo
 /**
  * Take teamai's servers out of the tools' local scopes every project
  * partition records (#915), each with the tool roots its project config
- * gives. The files it could not clean, whose records stay.
+ * gives, but those of the partitions in `skip`: a project still set up
+ * removes its own (#1025). The files it could not clean, whose records stay.
  */
-async function removeHomeLocalScopeMcpServers(): Promise<string[]> {
+async function removeHomeLocalScopeMcpServers(skip: readonly string[] = []): Promise<string[]> {
   const { removeLocalScopeMcpServers } = await import('./mcp-reconcile.js');
   const { projectsRootDir, readAnchorFile } = await import('./utils/partition.js');
   const left = new Set<string>();
   for (const dir of await listDirs(projectsRootDir())) {
     const dataHome = path.join(projectsRootDir(), dir);
+    if (skip.includes(dataHome)) continue;
     const anchor = await readAnchorFile(dataHome);
-    const toolRoots = anchor && await pathExists(anchor)
-      ? await resolveMemberToolRoots(anchor, { selfHeal: false })
+    const { checkoutForProjectAnchor } = await import('./utils/git.js');
+    const checkout = anchor ? await checkoutForProjectAnchor(anchor) : null;
+    const toolRoots = checkout
+      ? await resolveMemberToolRoots(checkout, { selfHeal: false })
       : (await loadLocalConfig())?.toolRoots;
     for (const file of await removeLocalScopeMcpServers(dataHome, toolRoots)) left.add(file);
   }
@@ -1761,8 +1942,8 @@ async function dropToolGitExcludePaths(
   const codexShared = (id: string): string[] => id === CODEX_TOOL ? [SHARED_AGENT_SKILLS_PATH] : [];
   // The tool's roots (`.claude`, `.github`), less what another tool in use reads there (WorkBuddy's `.codebuddy/rules`).
   const roots = [...new Set([...pathsOf(tool).map(toolInstallRoot), ...codexShared(tool)])];
-  const others = Object.keys(toolPaths).filter((id) => id !== tool && !isAgentExcluded(localConfig, id))
-    .flatMap((id) => [...pathsOf(id), ...codexShared(id)]);
+  const others = Object.keys(toolPaths).flatMap((id) =>
+    id === tool || isAgentExcluded(localConfig, id) ? [] : [...pathsOf(id), ...codexShared(id)]);
   const state = await loadStateForScope(localConfig);
   const records = state.lastPullByWorkspace ?? {};
   const checkouts = [...new Set([await realpath(projectRoot).catch(() => projectRoot), ...Object.values(records).flatMap(({ root }) => root ? [root] : [])])];
@@ -1836,11 +2017,11 @@ async function executeRemoval(
   const filesLeft: string[] = [...alreadyLeft.files ?? []];
   if (plan.gitHook) {
     const { removeGitHook } = await import('./git-hook.js');
-    try {
-      await removeGitHook(plan.gitHook.repoDir);
-      log.info(`Removed the teamai git hook from ${plan.gitHook.repoDir}`);
+    for (const repoDir of plan.gitHook.checkouts ?? [plan.gitHook.repoDir]) try {
+      await removeGitHook(repoDir);
+      log.info(`Removed the teamai git hook from ${repoDir}`);
     } catch (e) {
-      log.warn(`Could not remove the teamai git hook from ${plan.gitHook.repoDir}: ${(e as Error).message}. `
+      log.warn(`Could not remove the teamai git hook from ${repoDir}: ${(e as Error).message}. `
         + 'Remove it yourself: `git config --local --remove-section hook.teamai-post-checkout` (and hook.teamai-post-merge and hook.teamai-post-rewrite), '
         + 'and the `# >>> teamai git hook` block in .git/hooks/post-checkout, post-merge and post-rewrite.');
     }
@@ -1933,7 +2114,7 @@ async function executeRemoval(
         }
       }
     } catch (e) {
-      log.warn(`Failed to remove OpenCode hook (${scope} scope): ${(e as Error).message}`);
+      log.warn(`Failed to remove OpenCode hook (${installScopeName(scope)} scope): ${(e as Error).message}`);
     }
   }
 
@@ -2105,22 +2286,29 @@ async function executeRemoval(
   // buildRemovalPlan, not just the one detectShellProfile() resolves to today.
   // Only this scope's own block: another scope's may share the file (#876).
   const envShPath = path.join(plan.teamaiHome, 'env.sh');
+  const { envLoaderPath, removeEnvLoader, unregisterEnvScope } = await import('./resources/env-loader.js');
+  const owned = plan.shouldRemoveEnvLoader ? [envShPath, envLoaderPath()] : [envShPath];
   for (const profilePath of plan.shellProfiles) {
     try {
-      const content = await readFileSafe(profilePath);
-      if (content) {
-        const block = findEnvBlockFor(content, envShPath);
-        if (block && block.end !== null) {
-          const before = content.substring(0, block.start).replace(/\n+$/, '\n');
-          const after = content.substring(block.end).replace(/^\n+/, '\n');
-          await writeFile(profilePath, before + after);
-          log.success(`Cleaned shell profile: ${profilePath}`);
+      let content = await readFileSafe(profilePath);
+      let cleaned = false;
+      for (const sourced of owned) {
+        const block = content === null ? null : findEnvBlockFor(content, sourced);
+        if (content !== null && block && block.end !== null) {
+          content = content.substring(0, block.start).replace(/\n+$/, '\n') + content.substring(block.end).replace(/^\n+/, '\n');
+          cleaned = true;
         }
+      }
+      if (cleaned && content !== null) {
+        await writeFile(profilePath, content);
+        log.success(`Cleaned shell profile: ${profilePath}`);
       }
     } catch (e) {
       log.warn(`Failed to clean shell profile ${profilePath}: ${(e as Error).message}`);
     }
   }
+  if (plan.envScope) await unregisterEnvScope(plan.envScope);
+  if (plan.shouldRemoveEnvLoader) await removeEnvLoader();
 
   // (f) Remove teamai's docs from the docs directory: the mirror keeps no record, so a
   // doc goes only as a version from the team history; anything else is the member's (#993).
@@ -2175,14 +2363,20 @@ async function executeRemoval(
       const docsInside = docsKept && plan.docsDir !== null && plan.docsDir.startsWith(plan.teamaiHome + path.sep);
       const sharedManifest = plan.preserveSharedManifest && await pathExists(plan.preserveSharedManifest)
         ? await readFileSafe(plan.preserveSharedManifest) : null;
-      if (docsInside) await removeAllBut(plan.teamaiHome, plan.docsDir!);
+      const kept = [...docsInside ? [plan.docsDir!] : [], ...plan.keptForProjects.paths];
+      if (kept.length > 0) await removeAllBut(plan.teamaiHome, kept);
       else await remove(plan.teamaiHome);
       if (plan.preserveSharedManifest && sharedManifest) {
         await ensureDir(path.dirname(plan.preserveSharedManifest));
         await writeFile(plan.preserveSharedManifest, sharedManifest);
       }
-      const removed = docsInside ? `Removed ${plan.teamaiHome}/ but ${plan.docsDir}` : `Removed ${plan.teamaiHome}/`;
+      const removed = kept.length > 0 ? `Removed ${plan.teamaiHome}/ but ${kept.join(', ')}` : `Removed ${plan.teamaiHome}/`;
       log.success(sharedManifest ? `${removed} (preserved shared hooks manifest)` : removed);
+      const { projects } = plan.keptForProjects;
+      if (projects.length > 0) {
+        log.info(`Kept the data of ${projects.length} project(s) still set up on this machine: ${projects.map(({ name }) => name).join(', ')}. `
+          + `Run \`teamai uninstall\` in each project to remove it; after the last one, \`teamai uninstall\` outside any project removes ${plan.teamaiHome}.`);
+      }
     } catch (e) {
       log.warn(`Failed to remove ${plan.teamaiHome}: ${(e as Error).message}`);
     }
@@ -2226,12 +2420,13 @@ async function executeRemoval(
   return { pendingOpencode, hooksLeft, blocksLeft, filesLeft };
 }
 
-/** Remove everything under `root` but `keep` and the directories on the way to it. */
-async function removeAllBut(root: string, keep: string): Promise<void> {
+/** Remove everything under `root` but each path in `keep` and the directories on the way to them. */
+async function removeAllBut(root: string, keep: readonly string[]): Promise<void> {
   for (const name of await readdir(root)) {
     const entry = path.join(root, name);
-    if (entry === keep) continue;
-    if (keep.startsWith(entry + path.sep) && (await lstat(entry)).isDirectory()) await removeAllBut(entry, keep);
+    if (keep.includes(entry)) continue;
+    const inside = keep.filter((kept) => kept.startsWith(entry + path.sep));
+    if (inside.length > 0 && (await lstat(entry)).isDirectory()) await removeAllBut(entry, inside);
     else await remove(entry);
   }
 }
@@ -2274,7 +2469,13 @@ export async function uninstall(opts: UninstallOptions): Promise<void> {
     }
     // An index an older release left in the tree still owns Copilot's team hooks (#993).
     if (!opts.dryRun) await migrateLegacyManagedHooks(localConfig);
-    const plan = await buildRemovalPlan(localConfig, teamConfig, agentKey);
+    let plan = await buildRemovalPlan(localConfig, teamConfig, agentKey);
+    // The other checkouts of this identity are touched only with the data they share:
+    // a tool-only uninstall acts on this checkout unless it removes that data too.
+    if (agentKey && plan.includeShared) {
+      const withSiblings = await buildRemovalPlan(localConfig, teamConfig, agentKey, true);
+      if (withSiblings.includeShared) plan = withSiblings;
+    }
     // Uninstall never removes these, so they are named whatever happens next.
     await keepTrackedCopies(plan);
     for (const { files, entry } of plan.keptRuleFiles) log.warn(keptLegacyCopiesWarning(files, entry));
@@ -2397,7 +2598,7 @@ async function removeConfirmed(
     // What the HTTP source could not remove is recorded in its home, which must stay.
     if (shutdown === 'incomplete') httpSourceLeft.push(path.join(plan.teamaiHome, 'local-agent'));
     if (localConfig.scope === 'user') {
-      const left = await removeHomeLocalScopeMcpServers();
+      const left = await removeHomeLocalScopeMcpServers(plan.keptForProjects.projects.map(({ dataHome }) => dataHome));
       if (left.length > 0) {
         log.warn(`Uninstall incomplete: kept teamai's MCP records so removal can be retried. `
           + `Repair the JSON or permissions of ${left.join(', ')}, then run \`teamai uninstall\` again in this workspace.`);
@@ -2461,10 +2662,14 @@ async function removeConfirmed(
 
   // Codex team hooks that ran from the dispatcher in ~/.codex/hooks.json (#915),
   // before the data home goes: a dispatcher left running keeps the records for the retry.
-  const dispatchLeft = !agentKey || agentKey === 'codex' ? await stopCodexDispatch(teamConfig, localConfig) : null;
+  const dispatchLeft = !agentKey || agentKey === 'codex' || plan.includeShared
+    ? await stopCodexDispatch(teamConfig, localConfig, plan.includeShared)
+    : null;
+  // The workspace instruction excludes a pull wrote (#913), before the records that own them go.
+  const excludesLeft = plan.includeShared ? await withdrawWorkspaceInstructionExcludes(teamConfig, localConfig) : [];
   const { pendingOpencode, hooksLeft, blocksLeft, filesLeft } = await executeRemoval(plan, heldMcp, {
     hooks: dispatchLeft ? [{ what: `the Codex team-hook dispatchers in ${dispatchLeft}`, tool: 'codex' }] : [],
-    files: [...httpSourceLeft, ...plan.keptUnjudged],
+    files: [...httpSourceLeft, ...plan.keptUnjudged, ...excludesLeft],
   });
   const incomplete = pendingOpencode.length > 0 || hooksLeft.length > 0 || blocksLeft.length > 0 || filesLeft.length > 0;
 
@@ -2510,12 +2715,36 @@ async function removeConfirmed(
 }
 
 /**
+ * Take the `claudeMdExcludes` entries each checkout's pull wrote into its
+ * Claude settings for the workspaces above it (#913) back out, leaving the
+ * member's own. The settings files it could not edit, whose records then stay.
+ */
+async function withdrawWorkspaceInstructionExcludes(teamConfig: TeamaiConfig, localConfig: LocalConfig): Promise<string[]> {
+  const settings = scopedToolPaths(teamConfig, localConfig).claude?.settings;
+  if (localConfig.scope !== 'project' || !settings) return [];
+  const { syncWorkspaceInstructionExcludes } = await import('./workspace-children.js');
+  const left: string[] = [];
+  for (const { root, claudeMdExcludes } of Object.values((await loadStateForScope(localConfig)).lastPullByWorkspace ?? {})) {
+    if (!root || !claudeMdExcludes?.length) continue;
+    const settingsFile = path.join(root, path.dirname(settings), 'settings.local.json');
+    try {
+      const kept = await syncWorkspaceInstructionExcludes({ projectRoot: root, settingsFile, previous: claudeMdExcludes, withdraw: true });
+      if (kept.length > 0) left.push(settingsFile);
+    } catch (e) {
+      log.warn(`Could not take the workspace instruction excludes out of ${settingsFile}: ${(e as Error).message}`);
+      left.push(settingsFile);
+    }
+  }
+  return left;
+}
+
+/**
  * Stop the project's Codex team hooks that run from the dispatcher in
  * ~/.codex/hooks.json (#915). The file that keeps them running, or null.
  */
-async function stopCodexDispatch(teamConfig: TeamaiConfig, localConfig: LocalConfig): Promise<string | null> {
+async function stopCodexDispatch(teamConfig: TeamaiConfig, localConfig: LocalConfig, retireIdentity = false): Promise<string | null> {
   try {
-    return await stopCodexTeamHookDispatch(teamConfig, localConfig);
+    return await stopCodexTeamHookDispatch(teamConfig, localConfig, retireIdentity);
   } catch (e) {
     const index = path.join('~', '.teamai', 'codex-team-hooks.json');
     log.warn(`Failed to remove the Codex team-hook dispatchers: ${(e as Error).message}.`);
@@ -2541,6 +2770,9 @@ async function uninstallHomeOnly(opts: UninstallOptions): Promise<void> {
   console.log('⚠  The following TeamAI home directory will be removed:');
   console.log(`     ${home}/`);
   console.log('');
+  // Read before anything is deleted, as for a user-scope uninstall (#1025).
+  const kept = await keptForProjects();
+  printKeptForProjects(kept);
 
   if (opts.dryRun) {
     log.info('Dry run — no changes made');
@@ -2587,8 +2819,12 @@ async function uninstallHomeOnly(opts: UninstallOptions): Promise<void> {
       process.exitCode = 1;
       return;
     }
-    await remove(home);
-    log.success(`Removed ${home}/`);
+    if (kept.paths.length > 0) {
+      const { forgetUserEnvScope } = await import('./resources/env-loader.js');
+      await forgetUserEnvScope();
+      await removeAllBut(home, kept.paths);
+    } else await remove(home);
+    log.success(kept.paths.length > 0 ? `Removed ${home}/ but ${kept.paths.join(', ')}` : `Removed ${home}/`);
     log.success('teamai uninstalled');
   } catch (e) {
     log.warn(`Failed to remove ${home}: ${(e as Error).message}`);

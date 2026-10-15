@@ -3,7 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import fse from 'fs-extra';
 import { fileURLToPath } from 'node:url';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { shipped, shippedSkillDigestsMock } from './helpers/shipped-skills.js';
 import { commitTeamRepo } from './helpers/team-repo-history.js';
 
@@ -55,11 +55,14 @@ import { deployBuiltinRules } from '../builtin-rules.js';
 import { loadStateForScope, saveStateForScope } from '../config.js';
 import { checkoutKey } from '../pull.js';
 import { fileHash } from '../utils/fs.js';
+import { writeAnchorFile } from '../utils/partition.js';
 import { TeamaiConfigSchema, getDataHome, managedMcpManifestKey, managedMcpManifestPath } from '../types.js';
 import { ModelProfileSchema, resolveProfile } from '../models/profile.js';
 import { renderRuleForTool } from '../resources/rule-format.js';
 import { entryHash } from '../resources/mcp-format.js';
 import { switchModelProfile } from '../models/switch.js';
+import { getTeamSecretsPath } from '../secret-store.js';
+import YAML from 'yaml';
 import type { TeamaiConfig, LocalConfig } from '../types.js';
 
 // ─── Helpers ───────────────────────────────────────────
@@ -381,11 +384,12 @@ describe('uninstall', () => {
     expect(bashrcAfter).toBe(bashrc);
   });
 
-  // #876: a user-scope block and a project-scope block share ~/.zshrc.
-  // Uninstalling either scope removes its own block and leaves the other one
-  // exactly as it was, wherever each sits in the file.
+  // #876: a user-scope block and a project-scope block share ~/.zshrc, as
+  // versions before #1018 wrote them. Uninstalling either scope removes its
+  // own block and leaves the other one exactly as it was.
   describe('with a user-scope and a project-scope block in one profile', () => {
-    const scopeBlock = (envSh: string): string => new EnvHandler().generateShellBlock(path.dirname(envSh));
+    const scopeBlock = (envSh: string): string =>
+      `# [teamai:env:start]\n# DO NOT EDIT: This section is auto-managed by teamai\n[ -f '${envSh}' ] && source '${envSh}'\n# [teamai:env:end]`;
 
     async function setupTwoBlocks() {
       const fixture = await setupFixture(tmpDir);
@@ -435,6 +439,279 @@ describe('uninstall', () => {
       expect(zshrc).toContain(projectBlock);
       expect(zshrc).not.toContain(userBlock);
       expect(zshrc).toContain('# My zshrc config');
+    });
+  });
+
+  // #1018: one loader block serves every scope, and a registry routes each
+  // project's directories to its env.sh.
+  describe('with the env loader', () => {
+    const shellSees = (homeDir: string, dir: string, key: string): string =>
+      spawnSync('zsh', ['-c', `printenv ${key} || true`], {
+        cwd: dir, env: { HOME: homeDir, PATH: process.env.PATH, SHELL: '/bin/zsh' }, encoding: 'utf-8',
+      }).stdout.trim();
+    const loaderBlocks = async (homeDir: string): Promise<number> =>
+      ((await fse.readFile(path.join(homeDir, '.zshenv'), 'utf-8').catch(() => '')).match(/# \[teamai:env:start\]/g) ?? []).length;
+
+    async function setupUserAndProject(injectShellProfile = true) {
+      const fixture = await setupFixture(tmpDir);
+      vi.stubEnv('HOME', fixture.homeDir);
+      vi.stubEnv('SHELL', '/bin/zsh');
+      vi.stubEnv('ZDOTDIR', '');
+      const teamConfig = makeTeamConfig();
+      const projectTeamConfig = makeTeamConfig({ sharing: { skills: {}, rules: { enforced: [] }, docs: { localDir: '~/.teamai/docs' }, env: { injectShellProfile } } });
+      const userConfig = makeLocalConfig(fixture.homeDir, fixture.repoPath);
+      const projectRoot = path.join(tmpDir, 'work', 'api');
+      await fse.ensureDir(projectRoot);
+      execFileSync('git', ['init', '-q', projectRoot]);
+      const projectConfig = makeLocalConfig(projectRoot, fixture.repoPath, {
+        scope: 'project', projectRoot, dataHome: path.join(fixture.homeDir, '.teamai', 'projects', 'api'),
+      });
+      await fse.outputFile(path.join(projectConfig.dataHome!, 'config.yaml'), 'scope: project\n');
+      await writeAnchorFile(projectConfig.dataHome!, projectRoot);
+      const handler = new EnvHandler();
+      await handler.writeResolvedEnv([{ key: 'USER_ONLY', value: 'u' }], teamConfig, userConfig);
+      await handler.writeResolvedEnv([{ key: 'PROJECT_ONLY', value: 'p' }], projectTeamConfig, projectConfig);
+      return { ...fixture, teamConfig, projectTeamConfig, userConfig, projectConfig, projectRoot };
+    }
+
+    it.skipIf(spawnSync('zsh', ['-c', 'true']).status !== 0)('stops routing an uninstalled project, so a shell there gets the user env again', async () => {
+      const { homeDir, teamConfig, projectConfig, projectRoot } = await setupUserAndProject();
+      expect(shellSees(homeDir, projectRoot, 'USER_ONLY')).toBe('');
+      mockAutoDetectInit.mockResolvedValue({ localConfig: projectConfig, teamConfig });
+
+      await uninstall({ force: true });
+
+      expect(shellSees(homeDir, projectRoot, 'USER_ONLY')).toBe('u');
+      expect(await loaderBlocks(homeDir)).toBe(1);
+    });
+
+    it('removes the loader block with the last scope', async () => {
+      const { homeDir, teamConfig, userConfig, projectConfig } = await setupUserAndProject();
+      mockAutoDetectInit.mockResolvedValue({ localConfig: projectConfig, teamConfig });
+      await uninstall({ force: true });
+      mockAutoDetectInit.mockResolvedValue({ localConfig: userConfig, teamConfig });
+
+      await uninstall({ force: true });
+
+      expect(await loaderBlocks(homeDir)).toBe(0);
+    });
+
+    it('removes the loader script and its registry with the last scope, a project with no user scope', async () => {
+      const { homeDir, teamaiHome, teamConfig, projectConfig } = await setupUserAndProject();
+      await fse.remove(path.join(teamaiHome, 'config.yaml'));
+      await fse.remove(path.join(teamaiHome, 'env.sh'));
+      mockAutoDetectInit.mockResolvedValue({ localConfig: projectConfig, teamConfig });
+
+      await uninstall({ force: true });
+
+      expect(await loaderBlocks(homeDir)).toBe(0);
+      expect(await fse.pathExists(path.join(teamaiHome, 'env-loader.sh'))).toBe(false);
+      expect(await fse.pathExists(path.join(teamaiHome, 'env-scopes'))).toBe(false);
+    });
+
+    // A bash member whose zsh reads $ZDOTDIR/.zshenv: pull put the loader
+    // block there too, and the last scope's uninstall takes it out of both.
+    it('removes the loader block from the other shell\'s profile too, wherever ZDOTDIR puts it', async () => {
+      const { homeDir, teamConfig, userConfig, projectConfig } = await setupUserAndProject();
+      await fse.remove(path.join(homeDir, '.zshenv'));
+      const zdotdir = path.join(tmpDir, 'zdot');
+      const zshenv = path.join(zdotdir, '.zshenv');
+      await fse.outputFile(zshenv, '# my zshenv\n');
+      vi.stubEnv('SHELL', '/bin/bash');
+      vi.stubEnv('ZDOTDIR', zdotdir);
+      await new EnvHandler().writeResolvedEnv([{ key: 'USER_ONLY', value: 'u' }], teamConfig, userConfig);
+      const blocks = async (file: string): Promise<number> =>
+        ((await fse.readFile(file, 'utf-8').catch(() => '')).match(/# \[teamai:env:start\]/g) ?? []).length;
+      expect({ bashrc: await blocks(path.join(homeDir, '.bashrc')), zshenv: await blocks(zshenv) }).toEqual({ bashrc: 1, zshenv: 1 });
+
+      mockAutoDetectInit.mockResolvedValue({ localConfig: projectConfig, teamConfig });
+      await uninstall({ force: true });
+      mockAutoDetectInit.mockResolvedValue({ localConfig: userConfig, teamConfig });
+      await uninstall({ force: true });
+
+      expect({ bashrc: await blocks(path.join(homeDir, '.bashrc')), zshenv: await blocks(zshenv) }).toEqual({ bashrc: 0, zshenv: 0 });
+      expect(await fse.readFile(zshenv, 'utf-8')).toContain('# my zshenv');
+    });
+
+    // A zsh member's login bash reads ~/.bash_profile, which here does not
+    // source ~/.bashrc: pull put the block in both, and uninstall takes it out of both.
+    it('removes the loader block from the bash login profile too', async () => {
+      const { homeDir, teamConfig, userConfig, projectConfig } = await setupUserAndProject();
+      const bashrc = path.join(homeDir, '.bashrc');
+      const bashProfile = path.join(homeDir, '.bash_profile');
+      await fse.writeFile(bashrc, '# my bashrc\n');
+      await fse.writeFile(bashProfile, '# my bash_profile\n');
+      await new EnvHandler().writeResolvedEnv([{ key: 'USER_ONLY', value: 'u' }], teamConfig, userConfig);
+      const blocks = async (file: string): Promise<number> =>
+        ((await fse.readFile(file, 'utf-8').catch(() => '')).match(/# \[teamai:env:start\]/g) ?? []).length;
+      const files = [path.join(homeDir, '.zshenv'), bashrc, bashProfile];
+      expect(await Promise.all(files.map(blocks))).toEqual([1, 1, 1]);
+
+      mockAutoDetectInit.mockResolvedValue({ localConfig: projectConfig, teamConfig });
+      await uninstall({ force: true });
+      mockAutoDetectInit.mockResolvedValue({ localConfig: userConfig, teamConfig });
+      await uninstall({ force: true });
+
+      expect(await Promise.all(files.map(blocks))).toEqual([0, 0, 0]);
+      expect(await fse.readFile(bashProfile, 'utf-8')).toContain('# my bash_profile');
+    });
+
+    it.skipIf(spawnSync('bash', ['-c', 'true']).status !== 0)('removes the loader block from the bash files pull created for an installed bash', async () => {
+      const { homeDir, teamConfig, userConfig, projectConfig } = await setupUserAndProject();
+      const files = ['.zshenv', '.bashrc', '.profile'].map((name) => path.join(homeDir, name));
+      for (const file of files) await fse.remove(file);
+      await new EnvHandler().writeResolvedEnv([{ key: 'USER_ONLY', value: 'u' }], teamConfig, userConfig);
+      const blocks = async (file: string): Promise<number> =>
+        ((await fse.readFile(file, 'utf-8').catch(() => '')).match(/# \[teamai:env:start\]/g) ?? []).length;
+      expect(await Promise.all(files.map(blocks))).toEqual([1, 1, 1]);
+      expect(await fse.pathExists(path.join(homeDir, '.bash_profile'))).toBe(false);
+
+      mockAutoDetectInit.mockResolvedValue({ localConfig: projectConfig, teamConfig });
+      await uninstall({ force: true });
+      mockAutoDetectInit.mockResolvedValue({ localConfig: userConfig, teamConfig });
+      await uninstall({ force: true });
+
+      expect(await Promise.all(files.map(blocks))).toEqual([0, 0, 0]);
+    });
+
+    it('keeps the loader block when a user uninstall leaves a project behind', async () => {
+      const { homeDir, teamConfig, userConfig } = await setupUserAndProject();
+      mockAutoDetectInit.mockResolvedValue({ localConfig: userConfig, teamConfig });
+
+      await uninstall({ force: true });
+
+      expect(await loaderBlocks(homeDir)).toBe(1);
+    });
+
+    it.skipIf(spawnSync('zsh', ['-c', 'true']).status !== 0 || spawnSync('bash', ['-c', 'true']).status !== 0)('removes all teamai home state when no configuration is found and no project is set up or registered', async () => {
+      const { homeDir, teamaiHome, projectConfig } = await setupUserAndProject();
+      // A registered project keeps its state ('keeps a remaining project's env ... with no valid configuration'),
+      // and so does one still set up ('keeps an initialized project and a registered one ...').
+      await fse.remove(path.join(teamaiHome, 'env-scopes'));
+      await fse.remove(path.join(projectConfig.dataHome!, 'config.yaml'));
+      await fse.writeFile(path.join(homeDir, '.bashrc'), new EnvHandler().generateShellBlock(path.join(teamaiHome, 'env-loader.sh')));
+      mockAutoDetectInit.mockRejectedValue(new Error('no configuration'));
+
+      await uninstall({ force: true });
+
+      expect(await fse.pathExists(teamaiHome)).toBe(false);
+      expect(await fse.pathExists(projectConfig.dataHome!)).toBe(false);
+      expect(await loaderBlocks(homeDir)).toBe(1);
+      expect(shellSees(homeDir, tmpDir, 'PROJECT_ONLY')).toBe('');
+      const zsh = spawnSync('zsh', ['-c', ':'], {
+        env: { HOME: homeDir, PATH: process.env.PATH, SHELL: '/bin/zsh' }, encoding: 'utf-8',
+      });
+      expect(zsh.status, zsh.stderr).toBe(0);
+      expect(zsh.stdout).toBe('');
+      const bash = spawnSync('bash', ['--noprofile', '--norc', '-c', ':'], {
+        env: { HOME: homeDir, PATH: process.env.PATH, SHELL: '/bin/bash', BASH_ENV: path.join(homeDir, '.bashrc') }, encoding: 'utf-8',
+      });
+      expect(bash.status, bash.stderr).toBe(0);
+      expect(bash.stdout).toBe('');
+    });
+
+    // Both remove ~/.teamai, where the loader script and its registry live.
+    it.skipIf(spawnSync('zsh', ['-c', 'true']).status !== 0).each([
+      { uninstalling: 'the user scope', detects: 'user' },
+      { uninstalling: 'with no valid configuration', detects: '' },
+    ])('keeps a remaining project\'s env in its shells after uninstalling $uninstalling', async ({ detects }) => {
+      const { homeDir, teamaiHome, teamConfig, userConfig, projectConfig, projectRoot } = await setupUserAndProject();
+      if (detects) mockAutoDetectInit.mockResolvedValue({ localConfig: userConfig, teamConfig });
+      else mockAutoDetectInit.mockRejectedValue(new Error('no configuration'));
+      const elsewhere = path.join(tmpDir, 'elsewhere');
+      await fse.ensureDir(elsewhere);
+
+      await uninstall({ force: true });
+
+      expect(shellSees(homeDir, projectRoot, 'PROJECT_ONLY')).toBe('p');
+      expect(shellSees(homeDir, elsewhere, 'USER_ONLY')).toBe('');
+      expect(await fse.readFile(path.join(teamaiHome, 'env-scopes'), 'utf-8')).not.toMatch(/^user\t/m);
+      expect(await fse.pathExists(path.join(teamaiHome, 'config.yaml'))).toBe(false);
+      expect(await fse.pathExists(path.join(projectConfig.dataHome!, 'config.yaml'))).toBe(true);
+      expect(await fse.pathExists(path.join(projectConfig.dataHome!, 'env.sh'))).toBe(true);
+    });
+
+    // One rule for both (#1025, #1018): a project with a config, or one the env loader routes, stays.
+    it.each([
+      { uninstalling: 'the user scope', detects: 'user' },
+      { uninstalling: 'with no valid configuration', detects: '' },
+    ])('keeps an initialized project and a registered one after uninstalling $uninstalling', async ({ detects }) => {
+      const { teamaiHome, teamConfig, userConfig, projectConfig } = await setupUserAndProject();
+      // Registered only: the env loader still routes its directories to its env.sh.
+      await fse.remove(path.join(projectConfig.dataHome!, 'config.yaml'));
+      // Initialized only: a config, and no env registered.
+      const webRoot = path.join(tmpDir, 'work', 'web');
+      const webHome = path.join(teamaiHome, 'projects', 'web');
+      await fse.ensureDir(webRoot);
+      await fse.outputFile(path.join(webHome, 'config.yaml'), 'scope: project\n');
+      await writeAnchorFile(webHome, webRoot);
+      if (detects) mockAutoDetectInit.mockResolvedValue({ localConfig: userConfig, teamConfig });
+      else mockAutoDetectInit.mockRejectedValue(new Error('no configuration'));
+
+      await uninstall({ force: true });
+
+      expect(await fse.pathExists(path.join(projectConfig.dataHome!, 'env.sh'))).toBe(true);
+      expect(await fse.pathExists(path.join(webHome, 'config.yaml'))).toBe(true);
+      expect(await fse.pathExists(path.join(teamaiHome, 'env-scopes'))).toBe(true);
+      expect(await fse.pathExists(path.join(teamaiHome, 'env-loader.sh'))).toBe(true);
+      expect(await fse.pathExists(path.join(teamaiHome, 'config.yaml'))).toBe(false);
+    });
+
+    // Unreadable is not empty: nothing tells which projects the registry still routes.
+    it.skipIf(process.getuid?.() === 0).each([
+      { uninstalling: 'the user scope', detects: 'user' },
+      { uninstalling: 'with no valid configuration', detects: '' },
+    ])('keeps the loader, the registry and every project partition when the registry cannot be read, after uninstalling $uninstalling', async ({ detects }) => {
+      const { homeDir, teamaiHome, teamConfig, userConfig, projectConfig } = await setupUserAndProject();
+      const registry = path.join(teamaiHome, 'env-scopes');
+      const before = await fse.readFile(registry, 'utf-8');
+      if (detects) mockAutoDetectInit.mockResolvedValue({ localConfig: userConfig, teamConfig });
+      else mockAutoDetectInit.mockRejectedValue(new Error('no configuration'));
+      await fse.chmod(registry, 0o000);
+
+      try {
+        await uninstall({ force: true });
+      } finally {
+        await fse.chmod(registry, 0o644);
+      }
+
+      expect(await fse.readFile(registry, 'utf-8')).toBe(before);
+      expect(await fse.pathExists(path.join(teamaiHome, 'env-loader.sh'))).toBe(true);
+      expect(await fse.pathExists(path.join(projectConfig.dataHome!, 'config.yaml'))).toBe(true);
+      expect(await fse.pathExists(path.join(projectConfig.dataHome!, 'env.sh'))).toBe(true);
+      expect(await fse.pathExists(path.join(teamaiHome, 'config.yaml'))).toBe(false);
+      if (detects) expect(await loaderBlocks(homeDir)).toBe(1);
+      const { log } = await import('../utils/logger.js');
+      expect(vi.mocked(log.warn).mock.calls.some(([message]) => String(message).includes(`Could not read ${registry}`))).toBe(true);
+    });
+
+    it.each([
+      { uninstalling: 'the user scope with an opted-in project', detects: 'user' as const, injectShellProfile: true, legacyRegistry: false, removeLastProject: false, loader: true },
+      { uninstalling: 'the user scope with an opted-out project', detects: 'user' as const, injectShellProfile: false, legacyRegistry: false, removeLastProject: false, loader: false },
+      { uninstalling: 'the user scope with an old registry line', detects: 'user' as const, injectShellProfile: true, legacyRegistry: true, removeLastProject: false, loader: true },
+      { uninstalling: 'the last project while the user scope remains', detects: 'project' as const, injectShellProfile: true, legacyRegistry: false, removeLastProject: true, loader: true },
+    ])('preserves only the state needed after uninstalling $uninstalling', async ({ detects, injectShellProfile, legacyRegistry, removeLastProject, loader }) => {
+      const { homeDir, teamaiHome, teamConfig, projectTeamConfig, userConfig, projectConfig } = await setupUserAndProject(injectShellProfile);
+      if (removeLastProject) await fse.outputJson(path.join(teamaiHome, 'config.yaml'), userConfig);
+      if (legacyRegistry) {
+        const registry = path.join(teamaiHome, 'env-scopes');
+        const lines = (await fse.readFile(registry, 'utf-8')).trimEnd().split('\n');
+        await fse.writeFile(registry, `${lines.filter((line) => !line.startsWith('stamp\t')).join('\n')}\n`);
+      }
+      if (detects === 'user') mockAutoDetectInit.mockResolvedValue({ localConfig: userConfig, teamConfig });
+      else if (detects === 'project') mockAutoDetectInit.mockResolvedValue({ localConfig: projectConfig, teamConfig: projectTeamConfig });
+      else mockAutoDetectInit.mockRejectedValue(new Error('no configuration'));
+
+      await uninstall({ force: true });
+
+      expect(await fse.pathExists(path.join(projectConfig.dataHome!, 'config.yaml'))).toBe(!removeLastProject);
+      expect(await fse.pathExists(path.join(projectConfig.dataHome!, 'env.sh'))).toBe(!removeLastProject);
+      expect(await fse.pathExists(path.join(teamaiHome, 'env-scopes'))).toBe(true);
+      expect(await fse.pathExists(path.join(teamaiHome, 'env-loader.sh'))).toBe(loader);
+      if (detects) expect(await loaderBlocks(homeDir)).toBe(loader ? 1 : 0);
+      const registry = await fse.readFile(path.join(teamaiHome, 'env-scopes'), 'utf-8');
+      expect(registry.split('\n').some((line) => line.startsWith('user\t'))).toBe(removeLastProject);
+      expect(registry.split('\n').some((line) => line.split('\t')[2] === '-')).toBe(!loader);
     });
   });
 
@@ -4029,5 +4306,245 @@ describe('uninstall', () => {
 
     // File should be deleted entirely when nothing remains
     expect(await fse.pathExists(path.join(homeDir, '.claude', 'CLAUDE.md'))).toBe(false);
+  });
+});
+
+describe('user-scope uninstall and the projects still set up (#1025)', () => {
+  let tmpDir: string;
+
+  beforeEach(async () => {
+    tmpDir = await fse.mkdtemp(path.join(os.tmpdir(), 'teamai-uninstall-1025-'));
+    mockAutoDetectInit.mockReset();
+    mockReconcileHooks.mockReset();
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('linux');
+  });
+
+  afterEach(async () => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    await fse.remove(tmpDir);
+  });
+
+  /** A user scope set up in `homeDir`, its uninstall about to run. */
+  async function userScope(): Promise<{ homeDir: string; teamaiHome: string }> {
+    const { homeDir, repoPath, teamaiHome } = await setupFixture(tmpDir);
+    vi.stubEnv('HOME', homeDir);
+    vi.stubEnv('SHELL', '/bin/zsh');
+    mockAutoDetectInit.mockResolvedValue({ localConfig: makeLocalConfig(homeDir, repoPath), teamConfig: makeTeamConfig() });
+    return { homeDir, teamaiHome };
+  }
+
+  /** A project partition under `teamaiHome` anchored at `<tmpDir>/<name>`, with `files` in it. */
+  async function partition(teamaiHome: string, name: string, files: Record<string, string>): Promise<{ dir: string; anchor: string }> {
+    const anchor = path.join(tmpDir, name);
+    await fse.ensureDir(anchor);
+    const dir = path.join(teamaiHome, 'projects', `${name}-0123456789abcdef`);
+    await fse.outputFile(path.join(dir, 'anchor'), `${anchor}\n`);
+    for (const [rel, content] of Object.entries(files)) await fse.outputFile(path.join(dir, rel), content);
+    return { dir, anchor };
+  }
+
+  it('keeps a partition holding a config.yaml, byte for byte, and removes the user scope\'s own config', async () => {
+    const { teamaiHome } = await userScope();
+    const { dir } = await partition(teamaiHome, 'app', {
+      'config.yaml': 'scope: project\nrepo:\n  localPath: /x\n',
+      'state.json': '{"a":1}',
+      'team-repo/README.md': '# team\n',
+    });
+
+    await uninstall({ force: true });
+
+    expect(await fse.readFile(path.join(dir, 'config.yaml'), 'utf8')).toBe('scope: project\nrepo:\n  localPath: /x\n');
+    expect(await fse.readFile(path.join(dir, 'state.json'), 'utf8')).toBe('{"a":1}');
+    expect(await fse.readFile(path.join(dir, 'team-repo', 'README.md'), 'utf8')).toBe('# team\n');
+    expect(await fse.pathExists(path.join(teamaiHome, 'config.yaml'))).toBe(false);
+    expect(await fse.pathExists(path.join(teamaiHome, 'state.json'))).toBe(false);
+  });
+
+  it('removes a partition with no config.yaml, and projects/ when nothing in it is kept', async () => {
+    const { teamaiHome } = await userScope();
+    await partition(teamaiHome, 'agent-only', { 'workspaces/abc/managed-mcp.json': '{}' });
+
+    await uninstall({ force: true });
+
+    expect(await fse.pathExists(path.join(teamaiHome, 'projects'))).toBe(false);
+  });
+
+  it('names each kept project and how to remove it, a gone checkout by its partition', async () => {
+    const { teamaiHome } = await userScope();
+    const { anchor } = await partition(teamaiHome, 'app', { 'config.yaml': 'scope: project\n' });
+    const gone = await partition(teamaiHome, 'gone', { 'config.yaml': 'scope: project\n' });
+    await fse.remove(gone.anchor);
+
+    await uninstall({ force: true });
+
+    expect(log.info).toHaveBeenCalledWith(
+      `Kept the data of 2 project(s) still set up on this machine: ${anchor}, ${gone.dir} (checkout ${gone.anchor} missing: delete it by hand). `
+      + `Run \`teamai uninstall\` in each project to remove it; after the last one, \`teamai uninstall\` outside any project removes ${teamaiHome}.`,
+    );
+  });
+
+  it('a dry run lists the kept projects and shared files, and no learnings of theirs as deleted', async () => {
+    const { teamaiHome } = await userScope();
+    const { dir, anchor } = await partition(teamaiHome, 'app', { 'config.yaml': 'scope: project\n', 'pending-learnings/a.md': '# a\n' });
+    await fse.outputFile(path.join(teamaiHome, 'pending-learnings', 'b.md'), '# b\n');
+    await fse.outputFile(path.join(teamaiHome, 'managed-hooks.json'), '{}\n');
+    const printed: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((line?: unknown) => { printed.push(String(line ?? '')); });
+
+    await uninstall({ dryRun: true, force: true });
+
+    const out = printed.join('\n');
+    expect(out).toContain(`   Kept for the projects still set up on this machine (run \`teamai uninstall\` in each):\n     ${anchor}\n`
+      + `   and the shared files they read:\n     ${path.join(teamaiHome, 'managed-hooks.json')}\n`);
+    expect(out).toContain(`1 unpublished learning(s) in ${path.join(teamaiHome, 'pending-learnings')}`);
+    expect(out).not.toContain(path.join(dir, 'pending-learnings'));
+  });
+
+  it('leaves a kept project\'s servers in Claude\'s local scope, with their records, and removes those of a partition that is not a project', async () => {
+    const { homeDir, teamaiHome } = await userScope();
+    const server = { type: 'stdio', command: 'team-tool', args: [] };
+    const records = (key: string): string => JSON.stringify({ [`claude:local:${key}`]: [{ name: 'team-api', hash: entryHash(server) }] });
+    const app = await partition(teamaiHome, 'app', { 'config.yaml': 'scope: project\n' });
+    const stale = await partition(teamaiHome, 'stale', {});
+    await fse.outputFile(path.join(app.dir, 'managed-local-mcp.json'), records(app.anchor));
+    await fse.outputFile(path.join(stale.dir, 'managed-local-mcp.json'), records(stale.anchor));
+    const claudeJson = path.join(homeDir, '.claude.json');
+    await fse.writeJson(claudeJson, { projects: {
+      [app.anchor]: { mcpServers: { 'team-api': server } },
+      [stale.anchor]: { mcpServers: { 'team-api': server } },
+    } });
+
+    await uninstall({ force: true });
+
+    const projects = (await fse.readJson(claudeJson)).projects;
+    expect(projects[app.anchor].mcpServers).toEqual({ 'team-api': server });
+    expect(projects[stale.anchor]?.mcpServers ?? {}).toEqual({});
+    expect(await fse.readFile(path.join(app.dir, 'managed-local-mcp.json'), 'utf8')).toBe(records(app.anchor));
+  });
+
+  // The project-gated records a user-scope hook removal retains, and the project's Codex dispatchers.
+  it.each([
+    ['managed-hooks.json', '{"claude":[{"event":"SessionStart","matcher":"*","command":"if [ \\"$PWD\\" = \'/app\' ]; then teamai pull; fi"}]}\n'],
+    ['codex-team-hooks.json', '{"version":1,"projects":{"/app":{}}}\n'],
+  ])('keeps the shared %s a kept project\'s uninstall reads', async (file, content) => {
+    const { teamaiHome } = await userScope();
+    await partition(teamaiHome, 'app', { 'config.yaml': 'scope: project\n' });
+    await fse.outputFile(path.join(teamaiHome, file), content);
+
+    await uninstall({ force: true });
+
+    expect(await fse.readFile(path.join(teamaiHome, file), 'utf8')).toBe(content);
+  });
+
+  /** A kept project's config naming its team clone at `<tmpDir>/<name>-team`, which declares `secrets.yaml` when given. */
+  async function projectConfig(name: string, secretsYaml?: string): Promise<{ config: string; localConfig: LocalConfig }> {
+    const localPath = path.join(tmpDir, `${name}-team`);
+    await fse.outputFile(path.join(localPath, 'teamai.yaml'), `team: ${name}\n`);
+    if (secretsYaml) await fse.outputFile(path.join(localPath, 'env', 'secrets.yaml'), secretsYaml);
+    const localConfig = makeLocalConfig('', localPath, { scope: 'project', repo: { localPath, remote: `https://git.example.com/team/${name}.git` } });
+    return { config: YAML.stringify(localConfig), localConfig };
+  }
+
+  it.each([
+    { team: 'declares secrets', secrets: 'secrets:\n  - key: TOKEN\n', parses: true, machineKept: true, otherKept: false },
+    { team: 'declares none', secrets: undefined, parses: true, machineKept: false, otherKept: false },
+    { team: 'cannot be read', secrets: undefined, parses: false, machineKept: true, otherKept: true },
+  ])('keeps a kept project\'s team secrets; the machine\'s when its team $team', async ({ secrets, parses, machineKept, otherKept }) => {
+    const { teamaiHome } = await userScope();
+    const { config, localConfig } = await projectConfig('proj', secrets);
+    await partition(teamaiHome, 'app', { 'config.yaml': parses ? config : 'not: [valid\n' });
+    const teamFile = getTeamSecretsPath(localConfig);
+    const otherFile = path.join(teamaiHome, 'secrets', 'teams', `${'0'.repeat(64)}.json`);
+    const machineFile = path.join(teamaiHome, 'secrets', 'machine.json');
+    for (const file of [teamFile, otherFile, machineFile]) await fse.outputFile(file, '{}\n');
+
+    await uninstall({ force: true });
+
+    expect(await fse.pathExists(teamFile)).toBe(true);
+    expect(await fse.pathExists(otherFile)).toBe(otherKept);
+    expect(await fse.pathExists(machineFile)).toBe(machineKept);
+  });
+
+  it.each([
+    { config: 'reads', parses: true, otherKept: false },
+    { config: 'cannot be read', parses: false, otherKept: true },
+  ])('keeps the source installation records of a kept project whose config $config', async ({ parses, otherKept }) => {
+    const { teamaiHome } = await userScope();
+    const { config, localConfig } = await projectConfig('proj');
+    await partition(teamaiHome, 'app', { 'config.yaml': parses ? config : 'not: [valid\n' });
+    const installations = path.join(teamaiHome, 'sources', 'skills-src', 'installations');
+    const record = (teamCheckout: string): string => JSON.stringify({ teamCheckout, lastPull: '2026-01-01T00:00:00.000Z', installedSkills: ['s'] });
+    const projectRecord = path.join(installations, 'a.json');
+    const otherRecord = path.join(installations, 'b.json');
+    await fse.outputFile(projectRecord, record(localConfig.repo.localPath));
+    await fse.outputFile(otherRecord, record(path.join(teamaiHome, 'team-repo')));
+
+    await uninstall({ force: true });
+
+    expect(await fse.readFile(projectRecord, 'utf8')).toBe(record(localConfig.repo.localPath));
+    expect(await fse.pathExists(otherRecord)).toBe(otherKept);
+  });
+
+  /**
+   * A self-mode project with no remote at `<tmpDir>/app`, and a linked worktree
+   * at `<tmpDir>/app-sibling` whose `.teamai` declares a secret when asked. Its
+   * team files are each checkout's, as the checkout itself would hash them.
+   */
+  async function selfModeProject(siblingDeclares: boolean): Promise<{ config: string; anchor: string; sibling: string; teamFiles: string[] }> {
+    const anchor = path.join(tmpDir, 'app');
+    const sibling = path.join(tmpDir, 'app-sibling');
+    await fse.outputFile(path.join(anchor, '.teamai', 'teamai.yaml'), 'team: app\n');
+    execFileSync('git', ['init', '-q'], { cwd: anchor });
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'init'], { cwd: anchor });
+    execFileSync('git', ['worktree', 'add', '-q', sibling], { cwd: anchor });
+    await fse.outputFile(path.join(sibling, '.teamai', 'teamai.yaml'), 'team: app\n');
+    if (siblingDeclares) await fse.outputFile(path.join(sibling, '.teamai', 'env', 'secrets.yaml'), 'secrets:\n  - key: TOKEN\n');
+    const localConfig = makeLocalConfig('', path.join(anchor, '.teamai'), {
+      scope: 'project',
+      projectRoot: anchor,
+      repo: { localPath: path.join(anchor, '.teamai'), remote: '', kind: 'self', businessRepoRoot: anchor },
+    });
+    const teamFile = (root: string): string => getTeamSecretsPath({ ...localConfig, repo: { ...localConfig.repo, localPath: path.join(root, '.teamai') } });
+    return { config: YAML.stringify(localConfig), anchor, sibling, teamFiles: [teamFile(anchor), teamFile(await fse.realpath(sibling))] };
+  }
+
+  // A shared file goes only when no kept project can need it: what cannot be read or listed counts as needed.
+  it.each([
+    { project: 'its team clone is gone', setup: 'clone-gone', machineKept: true, unknownKept: false },
+    { project: 'its team clone is an empty folder', setup: 'clone-empty', machineKept: true, unknownKept: false },
+    { project: 'a self-mode sibling worktree has its own team file', setup: 'self', machineKept: false, unknownKept: false },
+    { project: 'a self-mode sibling worktree declares secrets', setup: 'self-sibling-declares', machineKept: true, unknownKept: false },
+    { project: 'a self-mode project names no checkout', setup: 'self-no-anchor', machineKept: true, unknownKept: true },
+    { project: 'a self-mode project\'s checkout is gone', setup: 'self-anchor-gone', machineKept: true, unknownKept: true },
+  ] as const)('keeps every secret and source record a kept project may read when $project', async ({ setup, machineKept, unknownKept }) => {
+    const { teamaiHome } = await userScope();
+    let teamFiles: string[];
+    if (setup === 'clone-gone' || setup === 'clone-empty') {
+      const { config, localConfig } = await projectConfig('proj');
+      await partition(teamaiHome, 'app', { 'config.yaml': config });
+      await fse.remove(localConfig.repo.localPath);
+      // A clone that is itself a mount point, unmounted, leaves its folder empty.
+      if (setup === 'clone-empty') await fse.ensureDir(localConfig.repo.localPath);
+      teamFiles = [getTeamSecretsPath(localConfig)];
+    } else {
+      const project = await selfModeProject(setup === 'self-sibling-declares');
+      const { dir } = await partition(teamaiHome, 'app', { 'config.yaml': project.config });
+      if (setup === 'self-no-anchor') await fse.remove(path.join(dir, 'anchor'));
+      if (setup === 'self-anchor-gone') await fse.remove(project.anchor);
+      teamFiles = project.teamFiles;
+    }
+    const otherFile = path.join(teamaiHome, 'secrets', 'teams', `${'0'.repeat(64)}.json`);
+    const machineFile = path.join(teamaiHome, 'secrets', 'machine.json');
+    const otherRecord = path.join(teamaiHome, 'sources', 'skills-src', 'installations', 'b.json');
+    for (const file of [...teamFiles, otherFile, machineFile]) await fse.outputFile(file, '{}\n');
+    await fse.outputFile(otherRecord, JSON.stringify({ teamCheckout: path.join(teamaiHome, 'team-repo'), lastPull: '2026-01-01T00:00:00.000Z', installedSkills: ['s'] }));
+
+    await uninstall({ force: true });
+
+    for (const file of teamFiles) expect(await fse.pathExists(file), file).toBe(true);
+    expect(await fse.pathExists(machineFile)).toBe(machineKept);
+    expect(await fse.pathExists(otherFile)).toBe(unknownKept);
+    expect(await fse.pathExists(otherRecord)).toBe(unknownKept);
   });
 });

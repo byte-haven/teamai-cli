@@ -1,6 +1,6 @@
 import path from 'node:path';
-import { COPILOT_TOOL_ID, getCopilotHome, resolveToolBaseDir, toolInstallRoot } from '../types.js';
-import type { ResourceType, ResourceItem, ResourceDiff, DeliveryTarget, TeamaiConfig, LocalConfig, State } from '../types.js';
+import { COPILOT_TOOL_ID, getCopilotHome, resolveToolBaseDir, toolGateRoot, toolInstallRoot } from '../types.js';
+import type { ResourceType, ResourceItem, ResourceDiff, DeliveryTarget, TeamaiConfig, LocalConfig, PendingPush, State } from '../types.js';
 
 /** The placement records `publishedNameFor` resolves a bare name through. */
 export type PlacementRecords = Pick<State, 'placedRules' | 'placedAgents'>;
@@ -16,6 +16,13 @@ const TOMBSTONE_FILE = '.removed';
  * `.codebuddy/rules` (#946), which says nothing about WorkBuddy.
  */
 const INSTALL_ROOTS: Readonly<Record<string, string>> = { workbuddy: '.workbuddy' };
+
+/**
+ * The HOME root that says a tool is installed, in every scope, for a tool with
+ * no project path of its own: Muse Code's `.agents` and `.mcp.json` are read
+ * by Codex and Claude Code too.
+ */
+const HOME_INSTALL_ROOTS: Readonly<Record<string, string>> = { muse: '.config/muse' };
 
 /** Each edition of a product sharing one project directory, and the HOME root that alone says the member runs it. */
 const EDITION_HOME_ROOTS: Readonly<Record<string, string>> = {
@@ -49,7 +56,9 @@ export async function isToolInstalledForConfig(
     if (localConfig.enabledAgents?.includes(tool) === true) return true;
     return pathExists(path.join(getUserHome(), editionHomeRoot));
   }
-  return ResourceHandler.isToolInstalled(Object.hasOwn(INSTALL_ROOTS, tool) ? INSTALL_ROOTS[tool] : toolPath, baseDir);
+  if (Object.hasOwn(HOME_INSTALL_ROOTS, tool)) return pathExists(path.join(getUserHome(), HOME_INSTALL_ROOTS[tool]));
+  const probe = Object.hasOwn(INSTALL_ROOTS, tool) ? INSTALL_ROOTS[tool] : toolPath;
+  return ResourceHandler.isToolInstalled(probe, baseDir, toolGateRoot(tool, probe, localConfig.toolRoots));
 }
 
 /**
@@ -57,15 +66,21 @@ export async function isToolInstalledForConfig(
  * Each resource type (skills, rules, docs, env, agents, hooks, mcp) implements this.
  */
 /**
- * What `push` knows before it scans. Only the destination an explicit
- * `--role`/`--project` names, and only agents read it: their scan has to
+ * What `push` knows before it scans. The destination an explicit
+ * `--role`/`--project` names, which only agents read: their scan has to
  * decide which team file a local edit is an edit OF, and that answer changes
  * when the user has named a namespace (see `AgentsHandler.scanLocalForPush`).
- * Rules and skills are placed after selection, so their scan needs nothing.
+ * And the open-PR records, which only skills read: an open PR is proof of
+ * where a new skill goes, so it decides the copy's destination before copies
+ * from several tools are merged (see `SkillsHandler.scanLocalForPush`).
  */
 export interface ScanForPushOptions {
   /** The namespace `--role <ns>` / `--project <id>` resolved to, if any. */
   namespace?: string;
+  /** Open-PR records whose branch is still on origin. */
+  pending?: readonly PendingPush[];
+  /** The real path of the copy `push --skill` names: --skill, not the scan, says why it is left out as another namespace's. */
+  requestedSkillPath?: string;
 }
 
 export abstract class ResourceHandler {
@@ -168,10 +183,13 @@ export abstract class ResourceHandler {
    * e.g. for toolPath ".codebuddy/skills", checks if ~/.codebuddy/ exists.
    * This prevents creating directories for tools the user hasn't installed.
    * @param baseDir - Override base directory (defaults to HOME). Used for project scope.
+   * @param rootSegment - The root to probe, when the caller can name it better
+   *   than the path's shape can (a member's recorded `toolRoots` entry; see
+   *   `toolGateRoot`). Defaults to `toolInstallRoot(toolPath)`.
    */
-  static async isToolInstalled(toolPath: string, baseDir?: string): Promise<boolean> {
+  static async isToolInstalled(toolPath: string, baseDir?: string, rootSegment?: string): Promise<boolean> {
     const base = baseDir ?? getUserHome();
-    const toolRoot = path.join(base, toolInstallRoot(toolPath));
+    const toolRoot = path.join(base, rootSegment ?? toolInstallRoot(toolPath));
     return pathExists(toolRoot);
   }
 
