@@ -1,3 +1,4 @@
+import { hookSettingsPath, hookToolPathsForConfig } from './types.js';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { detectProjectConfig, loadLocalConfig, loadTeamConfig } from './config.js';
@@ -25,8 +26,8 @@ import {
   installScopeName,
 } from './types.js';
 import { isToolInstalledForConfig } from './resources/base.js';
-import { installOf, locate, writableDir } from './locate.js';
-import { sameSkillDir } from './resources/skill-dirs.js';
+import { installOf, locate, writable } from './locate.js';
+import { samePlace } from './resources/places.js';
 import { describeInvalidToolHomes, envToolHome, realHost, reloadToolHomes, toolHomesPath } from './tool-home.js';
 import { isToolId } from './tools.js';
 import { isCodexTool } from './utils/tool-names.js';
@@ -36,8 +37,12 @@ import {
   toolPathsDroppedKeyNotes,
   buildSkillDirChecks,
   skillReadNotes,
+  buildRecordedPlaceChecks,
+  recordedPlaceNotes,
   buildRulesDeliveryChecks,
   buildAgentsDeliveryChecks,
+  buildAgentPlaceChecks,
+  agentReadNotes,
   buildInstructionDeliveryChecks,
   buildNamespaceNotes,
   buildMcpDeliveryChecks,
@@ -192,7 +197,7 @@ async function buildEnabledToolChecks(ctx: DoctorContext): Promise<Check[]> {
     // check exists to catch. A tool with no skills path (rules only) has no
     // such resolver, so it keeps the generic probe.
     const isInstalled = paths.skills
-      ? async (): Promise<boolean> => writableDir(await locate(tool, 'skills', installOf(ctx.teamConfig ?? { toolPaths }, localConfig))) !== null
+      ? async (): Promise<boolean> => writable(await locate(tool, 'skills', installOf(ctx.teamConfig ?? { toolPaths }, localConfig))) !== null
       : (): Promise<boolean> => isToolInstalledForConfig(tool, probePath, localConfig);
 
     // Pushed whether or not it passes. Every other check in the registry
@@ -299,7 +304,7 @@ function buildToolHomeChecks(localConfig: LocalConfig): Check[] {
     checks.push({
       name: `${tool} home matches ${live.variable}`,
       source: 'local',
-      check: async () => sameSkillDir(live.dir, recorded),
+      check: async () => samePlace(live.dir, recorded),
       fix: `${live.variable} puts the ${tool} home at ${live.dir}; this machine syncs ${tool} to ${recorded}. `
         + 'Re-run `teamai init` to record it.',
     });
@@ -351,7 +356,7 @@ async function buildHookChecks(
     const hookPath = hookToolPaths[tool]?.hooks
       ? path.join(resolveToolBaseDir(tool, { ...localConfig, scope: resolveHookScope(localConfig).scope }), hookToolPaths[tool]?.hooks ?? paths.hooks)
       : settings
-        ? path.join(baseDir, settings)
+        ? hookSettingsPath(tool, baseDir, settings)
         : undefined;
     if (!hookPath) continue;
     const settingsPath = hookPath;
@@ -503,7 +508,7 @@ export async function resolveDoctorContext(options: { gitContext?: GitContext } 
   const hookScope = resolveHookScope(localConfig);
   const hookToolPaths: TeamaiConfig['toolPaths'] = teamConfig
     ? Object.fromEntries(
-      Object.entries(scopedToolPaths(teamConfig, { ...localConfig, scope: hookScope.scope }))
+      Object.entries(hookToolPathsForConfig(teamConfig, localConfig))
         .filter(([tool]) => !isAgentExcluded(localConfig, tool)),
     )
     : {};
@@ -661,6 +666,9 @@ export async function buildChecks(ctx: DoctorContext, stage: CheckStage = 'docto
     ...await buildHookChecks(toolPaths, hookToolPaths, baseDir, localConfig),
     ...await buildDeliveryChecks(ctx),
     ...await buildSkillDirChecks(ctx),
+    ...await buildRecordedPlaceChecks(ctx, 'rules'),
+    ...await buildRecordedPlaceChecks(ctx, 'blocks'),
+    ...await buildAgentPlaceChecks(ctx),
     // Built only for `doctor`: the work is in building these, not in running
     // them, so skipping them post-pull is what keeps the budget for the rest.
     ...(stage === 'doctor' ? await buildRulesDeliveryChecks(ctx) : []),
@@ -882,6 +890,9 @@ export async function doctor(options: DoctorOptions): Promise<boolean> {
     ...await localAgentGitExcludeNotes(),
     ...await keptDocNotes(ctx),
     ...await skillReadNotes(ctx),
+    ...await recordedPlaceNotes(ctx, 'rules'),
+    ...await recordedPlaceNotes(ctx, 'blocks'),
+    ...await agentReadNotes(ctx),
   ];
 
   if (jsonMode) {
