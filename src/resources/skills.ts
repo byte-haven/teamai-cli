@@ -9,6 +9,7 @@ import { log } from '../utils/logger.js';
 import { debugOnce, warnOnce } from '../utils/warn-once.js';
 import { getFileContentWhenAdded, isPastVersionOf, resolveAnchors } from '../utils/git.js';
 import { isCliOwnedSkillName, ownedSkillFiles, prunedWhole, removeOwnedFiles, skillsGuardBase } from '../builtin-skills.js';
+import { generatedSkillAt } from '../workflow/discovery/generated-marker.js';
 import { installOf, locate, ownOf, SHARED_AGENT_SKILLS_PATH, writable, writesOf, type Install } from '../locate.js';
 import {
   loadRolesManifest, resolveRoleResourceNamespaces, RolesManifestNotFoundError, type RolesManifest,
@@ -93,7 +94,7 @@ export function describeSkippedSkillDirectory(skillName: string, tool: string, b
   return `Skipped ${skillName} (${tool}): ${why}. ${next}`;
 }
 
-function describeSkillDirectoryBlock(block: SkillDirectoryBlock): string {
+export function describeSkillDirectoryBlock(block: SkillDirectoryBlock): string {
   switch (block.kind) {
     case 'not-directory': return `${block.path} is not a directory; the existing file was left unchanged`;
     case 'outside-base': return `${block.target} is outside ${block.baseDir}`;
@@ -990,6 +991,7 @@ export class SkillsHandler extends ResourceHandler {
         if (tombstones.has(dir)) continue;
         if (pushIgnoredSkills.has(dir)) continue;
         if (isCliOwnedSkillName(dir)) continue; // Skip CLI built-in skills, current and legacy
+        if ((await generatedSkillAt(localDirPath)).kind === 'ours') continue; // Pull writes it from a workflow
         if (sourceSkillNames.has(dir)) continue; // Quarantine legacy/unpinned names
         // Compare the file actually scanned, not a future deployment target:
         // recursive scans and Codex's shared directory can differ from that target.
