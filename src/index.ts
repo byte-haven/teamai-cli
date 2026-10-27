@@ -376,7 +376,7 @@ registerPackagesCommand(program);
 
 program
   .command('doctor')
-  .description('Diagnose configuration issues')
+  .description('Diagnose configuration issues, and print the run mode (attended or unattended) and what set it: TEAMAI_MODE, CI, or the default')
   .option('--json', 'Output the report as JSON (suitable for CI)')
   .option('--fix', 'Remove lock files left behind by dead processes')
   .action(async (cmdOpts) => {
@@ -733,10 +733,9 @@ envCmd
   .command('list')
   .description('List team environment variables')
   .option('--reveal', 'Show env variable values in plaintext (default: masked)')
-  .action(async (cmdOpts) => {
-    const globalOpts = program.opts() as GlobalOptions;
+  .action(async (_cmdOpts, command: Command) => {
     const { envList } = await import('./env-commands.js');
-    await envList({ ...globalOpts, ...cmdOpts });
+    await envList(command.optsWithGlobals() as GlobalOptions & { reveal?: boolean });
   });
 
 envCmd
@@ -915,7 +914,7 @@ program
   .option('--pass <n>', 'With --run: the pass to judge; default the step\'s latest succeeded pass')
   .option('--session <id>', 'Judge this finished session of an agent tool on this machine, whatever sampling says, with --scorer. Prints the session\'s first prompt and directory first, then the label; the session and the judge\'s reasoning are never published.')
   .option('--source <platform>', 'With --session: the tool that holds it, as session migrate --source names it (claude-code, codex, opencode, …); needed unless the agent session variable names that session, or the captures its session-start hook wrote here name one platform for it')
-  .option('--scorer <name>', 'With --run: a scorer the run pinned or one teamai pull cached. With --session, or alone inside a session: a scorer teamai pull cached. Repeatable.', (value: string, previous: string[]) => previous.concat(value), [] as string[])
+  .option('--scorer <name>', 'With --run: a scorer the run pinned or one teamai pull cached. With --session, or alone inside a session: a scorer teamai pull cached, or a scorer file to try before pushing it: a path with / or ending in .md. A file\'s label is never stored, so it takes no --push; the output adds the labels stored for its scorer (stored) and its verdict on the session\'s first prompt alone (control). Repeatable.', (value: string, previous: string[]) => previous.concat(value), [] as string[])
   .option('--queue', 'With --run: leave the work to any driver\'s score --next instead of judging it here')
   .option('--batch', 'With --run or --session: the scorers share one judge call when they resolve to the same tool and model')
   .option('--push', 'Publish every pending label of this machine to scores/<member>/<YYYY-MM>.jsonl on teamai-reports, alone or after --session. Labels only: never the session, the prompt or the judge\'s reasoning. With usage reporting off, or when the push fails, they stay pending for the next --push.')
@@ -1564,11 +1563,16 @@ recallCmd
     const {
       repoPath, votesDir, learningsReadDirs, learningsWriteDir,
     } = paths;
+    const { safeDeliveredLearningsNamespaces } = await import('./workspace-children.js');
+    const learningsNamespaces = await safeDeliveredLearningsNamespaces(localConfig, 'recall maintenance');
 
     if (cmdOpts.confidenceWriteback) {
       const { computeAllConfidence, writeBackConfidence } = await import('./maintenance/index.js');
       const map = await computeAllConfidence(votesDir);
-      const written = await writeBackConfidence(learningsReadDirs, map, learningsWriteDir, { dryRun: cmdOpts.dryRun });
+      const written = await writeBackConfidence(learningsReadDirs, map, learningsWriteDir, {
+        dryRun: cmdOpts.dryRun,
+        namespaces: learningsNamespaces,
+      });
       if (written.length > 0 && !cmdOpts.dryRun) {
         await publishMaintenance(localConfig, `[teamai] Update confidence for ${written.length} learning(s)`, written);
       }
@@ -1579,6 +1583,7 @@ recallCmd
       const { findPruneCandidates, executePrune } = await import('./maintenance/index.js');
       const candidates = await findPruneCandidates(learningsReadDirs, votesDir, {
         threshold: cmdOpts.threshold,
+        namespaces: learningsNamespaces,
       });
       if (candidates.length === 0) {
         const { log } = await import('./utils/logger.js');
@@ -1619,7 +1624,9 @@ recallCmd
 
       log.info('\nGenerating AI-powered update drafts...');
       for (const entry of entries) {
-        const related = await findRelatedAdoptedLearnings(entry, votesDir, learningsReadDirs);
+        const related = await findRelatedAdoptedLearnings(entry, votesDir, learningsReadDirs, {
+          namespaces: learningsNamespaces,
+        });
         const draft = await generateUpdateDraft(entry, related);
         if (draft) {
           const draftPath = `${entry.path}.draft.md`;
@@ -1642,9 +1649,14 @@ recallCmd
     const cmdOpts = { ...(program.opts() as GlobalOptions), ...localOpts };
     const { autoDetectInit } = await import('./config.js');
     const { localConfig, teamConfig } = await autoDetectInit(undefined, { dryRun: cmdOpts.dryRun });
+    const { safeDeliveredLearningsNamespaces } = await import('./workspace-children.js');
+    const learningsNamespaces = await safeDeliveredLearningsNamespaces(localConfig, 'recall promote');
     if (learningId && !cmdOpts.dryRun) {
       const { promoteAndPublish } = await import('./maintenance/promotion-publish.js');
-      await promoteAndPublish(learningId, localConfig, teamConfig, { category: cmdOpts.category });
+      await promoteAndPublish(learningId, localConfig, teamConfig, {
+        category: cmdOpts.category,
+        namespaces: learningsNamespaces,
+      });
       return;
     }
     const {
@@ -1690,7 +1702,9 @@ recallCmd
     const {
       repoPath, votesDir, learningsReadDirs, learningsWriteDir,
     } = paths;
-    const candidates = await findPromotionCandidates(learningsReadDirs, votesDir, knowledgeCheckout);
+    const candidates = await findPromotionCandidates(learningsReadDirs, votesDir, knowledgeCheckout, {
+      namespaces: learningsNamespaces,
+    });
 
     if (candidates.length === 0) {
       log.info('No learnings eligible for promotion yet.');

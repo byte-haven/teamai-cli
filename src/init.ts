@@ -2,7 +2,7 @@ import YAML from 'yaml';
 import fs from 'node:fs';
 import path from 'node:path';
 import { readWorkspaceChildren } from './workspace-children.js';
-import { saveLocalConfig, loadTeamConfig, saveLocalConfigForScope, loadLocalConfigForScope, loadStateForScope, refreshRoleAssignment, saveStateForScope, resolveProjectDataHome } from './config.js';
+import { hasUserScopeInstall, saveLocalConfig, loadTeamConfig, saveLocalConfigForScope, loadLocalConfigForScope, loadStateForScope, refreshRoleAssignment, saveStateForScope, resolveProjectDataHome } from './config.js';
 import { codexTrustPolicy, deliveredHookFiles, describeUnappliedTeamHooks, hasTeamaiHooks, reconcileHooks, reconcileTeamHooksForConfig, reportCodexTrust, trustCodexForScope } from './hooks.js';
 import { configureGitUser, resolveAnchors, initRepo, isGitRepo, getRemoteUrl, getConfiguredRemoteUrl, remotesMatch, redactGitCredentials, pullRepoFastForward, DetachedTeamRepoError, pushRepoDirectly, autoPushViaMR, gitBlockTimeoutMs, createGitWithBlockTimeout } from './utils/git.js';
 import { withTimeout } from './utils/async.js';
@@ -27,7 +27,7 @@ async function settleModeSwitch(previous: LocalConfig | null, next: LocalConfig,
   const switched = await setAsideQueueOnModeSwitch(previous, next, async () => {
     const ownerChanged = previous
       ? !sameQueueOwner(queueOwner(previous), queueOwner(next))
-      : fs.existsSync(path.join(getDataHome(next), 'config.yaml'));
+      : await holdsInstallFor(next.scope, path.join(getDataHome(next), 'config.yaml'));
     if (ownerChanged) await dropAllSearchIndexes(getDataHome(previous ?? next));
     await save();
   });
@@ -38,6 +38,11 @@ async function settleModeSwitch(previous: LocalConfig | null, next: LocalConfig,
     );
     process.exit(1);
   }
+}
+
+/** Whether `scope`'s config file holds an install. ~/.teamai/config.yaml may hold only the member's own settings. */
+async function holdsInstallFor(scope: Scope, configPath: string): Promise<boolean> {
+  return scope === 'user' ? hasUserScopeInstall() : pathExists(configPath);
 }
 
 /**
@@ -112,6 +117,43 @@ import {
 } from './known-agents.js';
 import { TOOLS } from './tools.js';
 import { describeToolHomeChange, recordToolHomes } from './tool-home-record.js';
+
+function validAgentIds(teamConfig?: TeamaiConfig | null): string[] {
+  return [...new Set([
+    ...Object.keys(TOOLS),
+    ...KNOWN_AGENTS.map((agent) => agent.id),
+    ...Object.keys(teamConfig?.toolPaths ?? {}),
+  ])].sort();
+}
+
+function unknownAgentIds(agentIds: string[], teamConfig?: TeamaiConfig | null): string[] {
+  const known = new Set(validAgentIds(teamConfig));
+  return agentIds.filter((id) => !known.has(id));
+}
+
+function validateGitInitAgentIds(agentIds: string[], teamConfig?: TeamaiConfig | null): boolean {
+  const unknown = unknownAgentIds(agentIds, teamConfig);
+  if (unknown.length === 0) return true;
+
+  const subject = unknown.map((id) => '"' + id + '"').join(', ');
+  const explanation = unknown.length === 1
+    ? subject + ' is neither a built-in agent nor a key in the team\'s toolPaths in teamai.yaml.'
+    : subject + ' are neither built-in agents nor keys in the team\'s toolPaths in teamai.yaml.';
+  log.error(
+    'Unknown --agent id' + (unknown.length === 1 ? '' : 's') + ': ' + explanation +
+    ' Valid ids: ' + validAgentIds(teamConfig).join(', ') + '.',
+  );
+  return false;
+}
+
+function warnAboutUncheckedHttpAgentIds(agentIds: string[]): void {
+  const unknown = unknownAgentIds(agentIds);
+  if (unknown.length === 0) return;
+  log.warn(
+    'Cannot check custom --agent id(s) ' + unknown.map((id) => '"' + id + '"').join(', ') +
+    ' during HTTP init because the team config is unavailable. They may be valid once the team config is available.',
+  );
+}
 
 /**
  * Record each relocated tool root (every entry of `RELOCATABLE_TOOLS`, by the
@@ -656,6 +698,8 @@ export async function initHttp(
   const { resolveApiKey, saveApiKey, getApiKeyPath } = await import('./api-key.js');
 
   log.info('Initializing teamai (HTTP read-only consumer)...');
+  const requestedAgents = normalizeAgentList(options.agent);
+  warnAboutUncheckedHttpAgentIds(requestedAgents);
 
   // Step 0: scope (same rules as git init — default project)
   let scope: Scope;
@@ -696,7 +740,7 @@ export async function initHttp(
 
   // Re-init guard
   const existingConfigPath = path.join(teamaiHome, 'config.yaml');
-  if (await pathExists(existingConfigPath) && !options.force) {
+  if (await holdsInstallFor(scope, existingConfigPath) && !options.force) {
     const confirmed = await askConfirmation(`teamai already initialized at ${existingConfigPath}. Overwrite? [y/N] `);
     if (!confirmed) {
       log.info('Aborted. Existing config is unchanged.');
@@ -760,7 +804,6 @@ export async function initHttp(
   Object.assign(localConfig, await resolveProjectsForInit(localPath, options.project));
 
   // Persist --agent into enabledAgents (additive across runs)
-  const requestedAgents = normalizeAgentList(options.agent);
   if (requestedAgents.length > 0) {
     const existing = await loadLocalConfigForScope(scope, projectRoot);
     const prev = existing?.enabledAgents ?? [];
@@ -1187,10 +1230,25 @@ export async function initSelfRepo(options: GlobalOptions & {
   agent?: string | string[];
   force?: boolean;
   inheritUserScope?: boolean;
+  scope?: string;
 }): Promise<void> {
   // No preview yet, so stop before anything (#900).
   if (options.dryRun) {
     log.error(noDryRunPreview('init'));
+    process.exit(1);
+    return;
+  }
+  // Single-repo mode always installs at project scope. Ignoring an explicit
+  // --scope user would hand back a config the member did not ask for, so refuse
+  // before touching the repo (#1454).
+  if (options.scope === 'user') {
+    log.error(
+      '--scope user is not supported in single-repo mode (`teamai init --self` / `teamai init .`): '
+      + 'it installs at workspace scope. Run it again without --scope user. '
+      + 'For a user-scope install of this repo, write ~/.teamai/config.yaml by hand with '
+      + 'scope: user, username: <you>, repo.kind: self, repo.remote: <origin URL>, '
+      + 'repo.localPath: <repo>/.teamai and repo.businessRepoRoot: <repo>.',
+    );
     process.exit(1);
     return;
   }
@@ -1338,6 +1396,10 @@ export async function initSelfRepo(options: GlobalOptions & {
   const teamConfig = await loadTeamConfig(localPath);
   if (!teamConfig) {
     log.error('Failed to write a valid .teamai/teamai.yaml. Check filesystem permissions.');
+    process.exit(1);
+    return;
+  }
+  if (!validateGitInitAgentIds(normalizeAgentList(options.agent), teamConfig)) {
     process.exit(1);
     return;
   }
@@ -1623,6 +1685,7 @@ export async function init(options: GlobalOptions & {
   if (options.self || repoArg === '.') {
     return initSelfRepo({ ...options, provider: forcedProvider });
   }
+  const requestedAgents = normalizeAgentList(options.agent);
   log.info('Initializing teamai...');
 
   // Step 0: Resolve scope (default project; only explicit --scope user → ~/ )
@@ -1668,7 +1731,7 @@ export async function init(options: GlobalOptions & {
   }
 
   // Step 0.5: Re-init guard — warn if config already exists
-  if (await pathExists(existingConfigPath)) {
+  if (await holdsInstallFor(scope, existingConfigPath)) {
     log.warn(`teamai is already initialized for ${installScopeName(scope)} scope at ${existingConfigPath}`);
     if (options.force) {
       log.info('Overwriting existing config (--force)');
@@ -1761,7 +1824,7 @@ export async function init(options: GlobalOptions & {
     };
     const replacesAnother = existingLocalConfig
       ? !sameQueueOwner(queueOwner(existingLocalConfig), queueOwner(next))
-      : await pathExists(existingConfigPath);
+      : await holdsInstallFor(scope, existingConfigPath);
     if (replacesAnother) await settleModeSwitch(existingLocalConfig, next, () => moveConfigAside(existingConfigPath, next));
     replacedInstallSettled = true;
   };
@@ -2001,6 +2064,10 @@ export async function init(options: GlobalOptions & {
   // Remote teamai.yaml.scope (if present) is ignored — local install location
   // is decided only by --scope / default (issue #250).
   const teamConfig = await loadTeamConfig(localPath);
+  if (!validateGitInitAgentIds(requestedAgents, teamConfig)) {
+    process.exit(1);
+    return;
+  }
   const createdSkeleton = !teamConfig;
   if (!teamConfig) {
     log.warn('teamai.yaml not found in repo. Creating default config...');
@@ -2266,7 +2333,6 @@ export async function init(options: GlobalOptions & {
   localConfig.projects = resolvedProjects;
 
   // Persist --agent into enabledAgents (additive across runs)
-  const requestedAgents = normalizeAgentList(options.agent);
   // Interactive project init without --agent asks which tools the member uses.
   // Non-interactive runs skip the picker. Calling it would copy tools found in
   // HOME, and this init enables nothing unless --agent names a tool.

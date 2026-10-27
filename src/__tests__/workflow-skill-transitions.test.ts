@@ -572,7 +572,7 @@ const CASES: Array<{ name: string; rows: string[]; run: () => Promise<string[]> 
     run: async () => {
       const made = await harness({ release: RELEASE });
       expect(await made.call({ kind: 'describe', name: 'release' })).toMatchObject({ data: { describe: { ask: { kind: 'ask', question: {
-        text: '- Only you can answer the approval at go-live, from your own terminal or teamai dashboard.\n- Optional approvals: plan-review.\nHow should it run?',
+        text: '- Only you can answer the approval at go-live, from your own terminal or teamai dashboard.\n- Optional approval at plan-review: before `node -e "process.exit(0)"`.\n- The recommended start lets this session\'s agent answer optional approvals and say why; "answer optional approvals automatically" answers each approval yes.\nHow should it run?',
         options: [
           { label: 'Recommended: you decide optional approvals', start: 'teamai workflow start release --driver skill --hitl recommend' },
           { label: 'Same, but ask me at optional approvals', start: 'teamai workflow start release --driver skill --hitl person' },
@@ -901,7 +901,7 @@ const CASES: Array<{ name: string; rows: string[]; run: () => Promise<string[]> 
       const describe = { kind: 'describe', name: 'release-docs' } as const;
       const named = { ...made.config, workflows: { tools: { default: 'codex' } } };
       expect(await made.call(describe, { config: named })).toMatchObject({ data: { describe: { ask: { start: 'teamai workflow start release-docs --driver local' } } } });
-      expect(await made.call(describe, { tool: 'codebuddy' })).toMatchObject({ data: { describe: { ask: { start: 'teamai workflow start release-docs --driver local' } } } });
+      expect(await made.call(describe, { tool: 'cursor' })).toMatchObject({ data: { describe: { ask: { start: 'teamai workflow start release-docs --driver local' } } } });
       expect(await made.call({ kind: 'start', name: 'release-docs', answers: { confirmed: false }, inputs: undefined })).toMatchObject({ error: {
         code: 'needs_local_driver', message: expect.stringContaining('Ask the person to run teamai workflow start release-docs --driver local --tools default=claude in their own terminal.'),
       } });

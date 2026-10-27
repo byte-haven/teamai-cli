@@ -5,8 +5,10 @@ import { createHash } from 'node:crypto';
 import { getUserHome, expandHome } from './utils/home.js';
 import { log } from './utils/logger.js';
 import { realHost, toolHome } from './tool-home.js';
+import { channelsOf } from './tools.js';
 import type { WorkspaceChildren } from './workspace-children.js';
 import type { HeadState } from './utils/git.js';
+import type { RunMode } from './launch-context.js';
 import { AllowSchema } from './workflow/requirements.js';
 
 const COPILOT_USER_MCP_CONFIG = 'mcp-config.json';
@@ -148,6 +150,15 @@ export const SharingConfigSchema = z.object({
      *  attribution trailer. false = strip it (clean history). Users can override
      *  per-machine via `coAuthorEnabled` in local config. */
     enabled: z.boolean().default(true),
+  }).optional(),
+  // Optional: absent = no opinion, and teamai leaves every tool's own
+  // auto-compact setting alone. See resolveAutoCompactTokens().
+  autoCompact: z.object({
+    /** Context size, in tokens, at which members' AI tools compact the
+     *  conversation. Each tool expresses it its own way (window, limit or
+     *  ratio); see autocompact-reconcile.ts. Members can override per machine
+     *  via `autoCompactTokens` in local config. */
+    tokens: z.number().int().positive(),
   }).optional(),
   // Optional (not .default) so existing TeamaiConfig literals stay valid; use
   // getMcpSharing() for the defaulted view.
@@ -328,6 +339,22 @@ export function resolveCoAuthor(
 ): boolean | undefined {
   if (localConfig.coAuthorEnabled !== undefined) return localConfig.coAuthorEnabled;
   return teamConfig.sharing?.coAuthor?.enabled;
+}
+
+/**
+ * Resolve the auto-compact threshold in tokens. The member's per-machine
+ * `autoCompactTokens` wins (0 = opt out); else the team's
+ * `sharing.autoCompact.tokens`. Undefined means teamai sets nothing, and takes
+ * back what it set before.
+ */
+export function resolveAutoCompactTokens(
+  localConfig: { autoCompactTokens?: number },
+  teamConfig: { sharing?: { autoCompact?: { tokens?: number } } },
+): number | undefined {
+  if (localConfig.autoCompactTokens !== undefined) {
+    return localConfig.autoCompactTokens > 0 ? localConfig.autoCompactTokens : undefined;
+  }
+  return teamConfig.sharing?.autoCompact?.tokens;
 }
 
 // ─── Source config (cross-team subscription) ─────────
@@ -591,8 +618,7 @@ export const DEFAULT_TOOL_PATHS = {
   // from AGENTS.md/CLAUDE.md walking up the workspace tree. Hooks are
   // TypeScript extensions rather than a settings hook list, so the adapter
   // keeps one user extension and forwards the active cwd to hook-dispatch.
-  // MCP and model profiles follow PI_CODING_AGENT_DIR; hooks stay at the
-  // default agent dir until their callers move to locate. Pi reads no rules
+  // MCP, model profiles and the extension follow PI_CODING_AGENT_DIR. Pi reads no rules
   // directory: its user team rules are a block in ~/.pi/agent/AGENTS.md, and
   // in a project teamai's extension adds them to the system prompt (#946).
   pi: {
@@ -858,6 +884,9 @@ export const LocalConfigSchema = z.object({
    *  takes precedence over the team `sharing.coAuthor` default. Undefined means
    *  "defer to the team" (see resolveCoAuthor). */
   coAuthorEnabled: z.boolean().optional(),
+  /** Per-machine override of the team's `sharing.autoCompact.tokens`. 0 opts
+   *  out; undefined defers to the team (see resolveAutoCompactTokens). */
+  autoCompactTokens: z.number().int().min(0).optional(),
   /** Per-machine opt-out of trusting in Codex what teamai writes for it: the
    *  hooks (`hooks.state`) and, for project hooks, the project (#955).
    *  Undefined means on. */
@@ -878,6 +907,8 @@ export const LocalConfigSchema = z.object({
   toolRoots: z.record(z.string(), z.string()).optional(),
   /** Tools explicitly excluded from all teamai sync (set by `uninstall --agent`). Removed again by `init --agent`. */
   disabledAgents: z.array(z.string()).optional(),
+  /** The AI tool teamai's own calls run on this machine; TEAMAI_AI_TOOL overrides it. Checked when a call runs. */
+  ai: z.object({ tool: z.string().optional() }).optional(),
   /** Per-machine tool selection for locally executed workflow prompt steps. */
   workflows: z.object({
     tools: z.record(z.string(), z.string().min(1)).default({}),
@@ -1071,6 +1102,8 @@ export type DeliverySelection = z.infer<typeof DeliverySelectionSchema>;
 export const StateSchema = z.object({
   lastPush: z.string().nullable().default(null),
   lastPull: z.string().nullable().default(null),
+  /** First unconfirmed auto-report; cleared after success or when reporting is disabled. */
+  autoReportPendingSince: z.string().optional(),
   /** Git commit hash (short) of the team repo at the time of last successful pull. */
   lastPullRev: z.string().nullable().default(null),
   /** Installed, enabled tool targets that completed the last full pull. */
@@ -1572,21 +1605,34 @@ export interface GlobalOptions {
    */
   force?: boolean;
   /**
-   * Internal (the new-worktree git hook, `pull` only): deliver what the next
-   * session reads, without network when the team clone was fetched within
+   * Internal (git hooks and checkout preparation, `pull` only): deliver what
+   * the next session reads, without network when the team clone was fetched within
    * SOURCE_PULL_TTL_MS; sources come from their cached clones. Learnings,
    * reports, usage reporting and post-pull scripts are left to a full pull.
-   * `scripts.postDeploy` still runs when `prepareCheckout` is set.
+   * `scripts.postDeploy` still runs as `prepareCheckout` says.
    */
   inline?: boolean;
   /**
-   * Internal (the new-worktree git hook, `pull` only): after this inline
-   * delivery, wait for `scripts.postDeploy` before returning. A new linked
-   * worktree does not run init, so `postInit` never runs for it. A submodule's
-   * first checkout hits the same hook when that repo already has teamai's
-   * git hooks.
+   * Internal (`pull` only): deliver as into a new checkout, which does not run
+   * init, so `postInit` never runs for it, and wait for `scripts.postDeploy`.
+   * - `always`: a workflow worktree whose agent files were just put back to a
+   *   base commit. postDeploy runs on every such pull.
+   * - `once`: a linked worktree, a submodule's first checkout when that repo
+   *   already has teamai's git hooks (and the pull that hook hands over to,
+   *   through TEAMAI_PREPARE_CHECKOUT), or a worktree an agent tool created
+   *   without git hooks. Only the pull that writes the checkout's first record
+   *   runs postDeploy; an inline one finding a record under the sync lock
+   *   delivers nothing. A pass whose checkout is removed under it stops
+   *   before its next write phase.
    */
-  prepareCheckout?: boolean;
+  prepareCheckout?: 'always' | 'once';
+  /**
+   * Internal (checkout preparation from a tool use, with `inline`): deliver
+   * from the team clone as last fetched, however long ago. A tool use then
+   * never holds the sync lock through a fetch, nor retries one on every call
+   * while the team repo is unreachable; the session's full pull fetches.
+   */
+  localOnly?: boolean;
   /**
    * Internal (post-merge/post-rewrite git hooks, with `inline`): fetch the team repo
    * whatever its fetch stamp says, and give up after this many ms; the scope
@@ -1773,7 +1819,20 @@ export interface UserStats {
    * record files under workflows/runs/ carry the per-run allowlist.
    */
   workflows?: { runs: number; succeeded: number; failed: number; totalDurationMs: number };
+  /**
+   * The part of `interventions`, `prompts`, `tokens` and `daily` recorded in each run mode. Those top-level counters
+   * keep every count of the member's own sessions, so what neither holds was not recorded with a mode: counts from
+   * before modes were recorded, and events without one. Sessions teamai launched count in none of them.
+   */
+  attended?: UserModeStats;
+  unattended?: UserModeStats;
 }
+
+/** The counters of {@link UserStats} one run mode holds. */
+export type UserModeStats = Pick<UserStats, 'interventions' | 'prompts' | 'tokens' | 'daily'>;
+
+/** A count split by the run mode it was recorded in; `notRecorded` is the rest, recorded without one. */
+export type RunModeSplit = Record<RunMode | 'notRecorded', number>;
 
 /** Aggregated, privacy-preserving activity for one UTC day. */
 export interface DailyUserStats {
@@ -1925,6 +1984,16 @@ export interface DashboardEvent {
    * attribution then uses the session's last anchor, else `cwd`.
    */
   projectAnchor?: string;
+  /**
+   * The run mode the session's hook resolved. Absent on events written before it was recorded, which count in neither
+   * mode. See `SessionRun` in launch-context.ts.
+   */
+  runMode?: RunMode;
+  /**
+   * Who launched the session when teamai did, such as `workflow` for a step. Such an event never counts as the member's:
+   * not in sessions, interventions, prompts or tokens.
+   */
+  launchedBy?: string;
   /** First user prompt (captured from UserPromptSubmit) */
   promptSummary?: string;
   /**
@@ -2587,7 +2656,7 @@ function isAddressableRootSegment(segment: string): boolean {
  * fixed `.claude` path is `legacyHooksNeedReinject`, a read-only probe for a
  * pre-dispatch migration. Codex qualifies — hooks, skills, rules, agents and
  * MCP resolve through `toolPaths`, co-author through `resolveToolRootDir`, and
- * model switching reads `CODEX_HOME` itself. `toolRoots` stays a generic
+ * model switching reads `CODEX_HOME` when the shell sets it, else the recorded root. `toolRoots` stays a generic
  * record, so a tool joins this table as soon as its writes have been audited.
  *
  * Cursor CLI is in this table as its two roots rather than as `cursor`. It
@@ -2597,8 +2666,8 @@ function isAddressableRootSegment(segment: string): boolean {
  * the variables say. `toolPaths.cursor` therefore has to stay put, and a key
  * named `cursor` would move it: `applyToolRoots` re-roots the `toolPaths` entry
  * of every key it finds. So the two names below stand for roots, not tools, and
- * only the two writers that address those roots read them (`getCursorProjectsDir`
- * in `session-flow/fs.ts` and `cursorConfigDir` below).
+ * only the two writers that address those roots read them (`sessionStoreDir`
+ * in `locate.ts` and `cursorConfigDir` below).
  *
  * Those two keys carry no `toolPaths` entry, which is also why `doctor`'s
  * `buildToolRootChecks` skips them: the check compares where teamai would write
@@ -3260,16 +3329,11 @@ export function resolveHookScope(
   };
 }
 
-/** ZCode reads CLI hooks only from HOME, including in self/project mode. */
-export function hookSettingsPath(tool: string, baseDir: string, settings: string): string {
-  return path.join(tool === 'zcode' ? getUserHome() : baseDir, settings);
-}
-
-/** Hook paths follow their delivery scope; ZCode's CLI config is always user scoped. */
+/** Hook paths follow their delivery scope; a tool that takes its user hooks in self mode too (`HooksChannels.self`, ZCode's CLI) keeps its user ones. */
 export function hookToolPathsForConfig(teamConfig: TeamaiConfig, localConfig: LocalConfig): TeamaiConfig['toolPaths'] {
   const paths = scopedToolPaths(teamConfig, { ...localConfig, scope: resolveHookScope(localConfig).scope });
-  const zcode = scopedToolPaths(teamConfig, { ...localConfig, scope: 'user' }).zcode;
-  return zcode ? { ...paths, zcode } : paths;
+  const user = scopedToolPaths(teamConfig, { ...localConfig, scope: 'user' });
+  return Object.fromEntries(Object.entries(paths).map(([tool, scoped]) => [tool, channelsOf(tool).hooks.self === 'user' ? user[tool] ?? scoped : scoped]));
 }
 
 /**
@@ -3280,11 +3344,21 @@ export function hookToolPathsForConfig(teamConfig: TeamaiConfig, localConfig: Lo
 export function resolveToolRootDir(
   tool: string,
   defaultRoot: string,
-  toolRoots?: Record<string, string>,
+  toolRoots?: Readonly<Record<string, string>>,
+  at: HomePaths = processHomePaths(),
 ): string {
+  return recordedToolRootDir(tool, toolRoots, at) ?? at.path.join(at.home, ...defaultRoot.split('/'));
+}
+
+/** The member's recorded root of `tool` under `at.home`, or null when none is recorded or it is ignored (and warned). */
+export function recordedToolRootDir(
+  tool: string,
+  toolRoots: Readonly<Record<string, string>> | undefined,
+  at: HomePaths = processHomePaths(),
+): string | null {
   const configured = toolRoots?.[tool];
-  const segment = configured ? toolRootSegment(tool, configured) : null;
-  return path.join(getUserHome(), segment ?? defaultRoot);
+  const segment = configured ? toolRootSegment(tool, configured, at) : null;
+  return segment === null ? null : at.path.join(at.home, ...segment.split('/'));
 }
 
 /**

@@ -27,6 +27,7 @@ import {
 } from '../scorers/label.js';
 import { LabelStore, reasoningPath, shareFailedLabelHint } from '../scorers/label-store.js';
 import { installedJudgeTools, isJudgeTool, runLocalJudge } from '../scorers/judge.js';
+import { JUDGE_TOOLS } from '../tool-launch/tools.js';
 import { loadModelAliases } from '../models/aliases.js';
 import { chooseJudgeModel } from '../scorers/judge-model.js';
 import { isSampled } from '../scorers/sampling.js';
@@ -34,6 +35,7 @@ import { scoringUnavailable } from '../scorers/home.js';
 import { requiredIsolation, scorerIsolationSource, unknownIsolationText, type IsolationSetting } from '../scorers/isolation.js';
 import { scopeScoring } from '../scorers/settings.js';
 import { answerSchema, evidenceDirOf, sweepEvidence, type Rubrics } from '../scorers/evidence.js';
+import { agreedRunMode } from '../launch-context.js';
 import { sessionLabel, SessionWork, writeSessionEvidence, type JudgedSession, type SessionEntry } from '../session-flow/session-work.js';
 import { buildEvidence, evidencePlan } from './scoring-evidence.js';
 import { error, ok } from './engine.js';
@@ -868,9 +870,12 @@ async function labelJudgeLease(
     switch (lease.source) {
       case 'workflow':
         return labelMembers({ config, submission, now, local, members: lease.members, labelOf: (attempt, { scorer, rubric, label, score, passed, judge, scoredAt }) => {
-          const reported = evidencePlan(lease.run, attempt.subject).passes.flatMap((judged) => judged.used ?? []);
+          const judged = evidencePlan(lease.run, attempt.subject).passes;
+          const reported = judged.flatMap((pass) => pass.used ?? []);
           const used = reported.length > 0 ? { skills: [...new Set(reported.flatMap((each) => each.skills))].sort() } : undefined;
-          return { label: { scorer, rubric, label, score, passed, source: 'workflow', subject: attempt.subject, ...(used ? { used } : {}), judge, scoredAt } };
+          // The pass's mode, or the one every pass a workflow step ran agrees on: never the judge's.
+          const runMode = agreedRunMode(judged.map((pass) => pass.runMode));
+          return { label: { scorer, rubric, label, score, passed, source: 'workflow', subject: attempt.subject, ...(used ? { used } : {}), judge, ...(runMode ? { runMode } : {}), scoredAt } };
         } });
       case 'session':
         return labelMembers({ config, submission, now, local, members: lease.members, labelOf: (attempt, verdict) => ({
@@ -1190,7 +1195,7 @@ export async function scoreOnDemand(config: LocalConfig, demand: ScoreDemand, no
   if (demand.queue) return ok({ queued: asked.map(({ scorer }) => ({ scorer, subject })) });
 
   const [tool, ...tools] = installedJudgeTools(evidencePlan(run, subject).passes.flatMap((judged) => judged.tool ?? []));
-  if (!tool) return error('judge_tool_unavailable', 'No judge tool is on PATH. Install Claude Code, Codex, OpenCode or CodeBuddy, or add --queue so another driver judges this pass.');
+  if (!tool) return error('judge_tool_unavailable', `No judge tool is on PATH. Install one of: ${JUDGE_TOOLS.join(', ')}, or add --queue so another driver judges this pass.`);
   const driver = driverIdentity('local', process.cwd());
   const ids = asked.map(({ scorer }) => entryIdOf(scorer, subject));
   const labelled: SucceededAttempt[] = [];
