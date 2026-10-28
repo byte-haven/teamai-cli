@@ -22,7 +22,7 @@ export const TOOL_SUPPORT_PAGES = {
 
 export type ToolSupportLang = keyof typeof TOOL_SUPPORT_PAGES;
 
-const FEATURE_KEYS = ['env', 'workflows', 'recall', 'stats', 'aiBackend', 'votesJudge', 'agentHooks'] as const satisfies readonly (keyof ToolFeatures)[];
+const FEATURE_KEYS = ['env', 'workflows', 'recall', 'stats', 'aiBackend', 'votesJudge', 'sessionJudge', 'agentHooks'] as const satisfies readonly (keyof ToolFeatures)[];
 
 const TEXT = {
   en: {
@@ -44,7 +44,7 @@ const TEXT = {
     notes: 'Notes:',
     columns: {
       tool: 'Tool', home: 'Home', skills: 'Skills', rules: 'Rules', blocks: 'Instruction blocks', agents: 'Agents', hooks: 'Hooks', mcp: 'MCP', sessions: 'Sessions',
-      env: 'Env', workflows: 'Workflows', recall: 'Recall', stats: 'Stats', aiBackend: 'AI backend', votesJudge: 'Votes judge', agentHooks: 'HTTP agent hooks',
+      env: 'Env', workflows: 'Workflows (local driver)', recall: 'Recall', stats: 'Stats', aiBackend: 'AI backend', votesJudge: 'Votes judge', sessionJudge: 'Session judge', agentHooks: 'HTTP agent hooks',
     },
   },
   'zh-CN': {
@@ -66,7 +66,7 @@ const TEXT = {
     notes: '注：',
     columns: {
       tool: '工具', home: '主目录', skills: '技能', rules: '规则', blocks: '指令块', agents: 'Agents', hooks: 'Hooks', mcp: 'MCP', sessions: '会话',
-      env: '环境变量', workflows: '工作流', recall: 'Recall', stats: '统计', aiBackend: 'AI 后端', votesJudge: '投票评审', agentHooks: 'HTTP agent hooks',
+      env: '环境变量', workflows: '工作流（本地驱动）', recall: 'Recall', stats: '统计', aiBackend: 'AI 后端', votesJudge: '投票评审', sessionJudge: '会话评审', agentHooks: 'HTTP agent hooks',
     },
   },
 } as const satisfies Record<ToolSupportLang, unknown>;
@@ -108,8 +108,9 @@ function homeMove(move: HomeMove, dir: string): string {
   switch (move.kind) {
     case 'env': return `\`$${move.name}\``;
     case 'xdg': return `\`$XDG_CONFIG_HOME/${move.child}\``;
-    case 'win32-appdata': return `\`%LOCALAPPDATA%\\${move.child}\``;
-    case 'profile-suffix': return `\`~/${dir}-$${move.name}\``;
+    case 'openclaw-state': return `\`$OPENCLAW_STATE_DIR\` \`$OPENCLAW_HOME/${dir}[-$OPENCLAW_PROFILE]\``;
+    case 'omp-agent': return '`~/$PI_CONFIG_DIR/agent` `~/$PI_CONFIG_DIR/profiles/$OMP_PROFILE/agent` (or `$PI_PROFILE`)';
+    case 'hermes-home': return `\`$HERMES_HOME\` \`~/${dir}$HERMES_DATA_DIR_SUFFIX\` \`%LOCALAPPDATA%\\hermes$HERMES_DATA_DIR_SUFFIX\` \`<home>/profiles/<active_profile>\``;
     default: {
       const unhandled: never = move;
       return unhandled;
@@ -143,7 +144,7 @@ function userRow(tool: ToolId, d: ToolDescriptor): string[] {
     channel(d.rules.user, (c) => c.channel === 'inline' ? `in the blocks file (${c.label})` : reads(c.reads)),
     channel(d.blocks.user, (c) => reads(c.reads)),
     channel(d.agents.user, (c) => reads(c.reads)),
-    channel(hooks.user, (c) => c.channel === 'settings' ? reads(c.reads) : `${c.adapter} ${EVIDENCE[c.evidence]}`),
+    channel(hooks.user, (c) => c.channel === 'settings' ? reads(c.reads) : `${c.adapter}${c.teamHooks ? ' incl. team hooks' : ''} ${EVIDENCE[c.evidence]}`),
     channel(d.mcp.user, (c) => reads(c.reads)),
     typeof d.sessions === 'string' ? channel(d.sessions, () => '') : d.sessions.join(', '),
   ];

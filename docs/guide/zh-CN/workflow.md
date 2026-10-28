@@ -150,7 +150,7 @@ CI 里用一步拦住这个分支：
 
 内联工作流包含 `steps`，以及可选的 `ends` 和 `outputs`，用法与文件中相同。它没有 `inputs`，它所在的步骤也不能有 `with`：它的步骤读取外层工作流的输入，以及外层步骤直接或间接 `needs` 的步骤。内联工作流中与外层步骤同 id 的步骤会遮住外层那个步骤。它的步骤按路径租用，例如 `check.classify`；其中的 `end` 只结束这个内联工作流。内联工作流可以运行工作流文件，也可以再包含内联工作流。
 
-在本地配置中按机器选择无界面工具：
+在 `~/.teamai/config.yaml` 中为本机选择无界面工具，或在某个 workspace 自己的 `config.yaml` 中只为它选择（见[成员设置](./reference.md#成员设置)）：
 
 ```yaml
 workflows:
@@ -273,6 +273,37 @@ jobs:
 
 `--auto-approve` 对可选的 `approve` 请求回答 yes，对可选的 `choose` 请求选择默认值。无人值守的作业里没人能回答必需的请求，因此它所在的步骤以 `hitl_required` 失败，运行也随之失败。要从另一条分支启动运行（例如 CI 失败的分支），请按分支名检出它，例如在 `pull_request` 事件中使用 `ref: ${{ github.head_ref }}`。默认的 `pull_request` checkout 是 detached merge commit，`workflow start` 会拒绝它。TeamAI 不安装触发器，也不等待 CI 或合并。
 
+### 从 CI 接手交出的运行
+
+运行器作业不自己启动运行，而是把成员[交给它](#把运行交给运行器)的运行跑完。在 self 模式下（`teamai init .`），业务仓库同时也是团队仓库，作业自己的 token 就能访问两者，因此不需要个人 token：
+
+```yaml
+# .github/workflows/teamai-runner.yml
+on:
+  workflow_dispatch:
+  schedule: [{ cron: "*/15 * * * *" }]
+concurrency: teamai-runner
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    permissions: { contents: write, pull-requests: write }
+    env:
+      TEAMAI_MODE: unattended                                 # CI 已经设置了它；在 VM 上用 cron 运行的作业需要它
+      GH_TOKEN: ${{ github.token }}                           # deliver: pr 用它开 pull request
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}     # 提示词步骤所用工具的密钥
+      SIGNING_KEY: ${{ secrets.SIGNING_KEY }}                 # 它应接手的运行中每个 requires.env 键
+    steps:
+      - uses: actions/checkout@v5
+      - run: npm install -g @anthropic-ai/claude-code         # --tools 指定的工具
+      - run: git config --global user.name acme-runner && git config --global user.email runner@acme.example
+      - run: npx teamai-cli init . --provider git && npx teamai-cli pull
+      - run: npx teamai-cli workflow resume --next --tools default=claude --auto-approve
+      - if: always()
+        run: npx teamai-cli score --drain                     # 评审并发布被中断的作业留下的内容
+```
+
+每个作业最多接手一个运行，下一个由下一次定时触发接手。`git config user.name` 是运行器的成员名：团队分配角色时，把它列进 [`.teamai/manifest/members.yaml`](distribution.md#在团队仓库里分配角色)（团队仓库单独存在时是 `manifest/members.yaml`）。团队仓库与业务仓库分开时，需要一个能向团队仓库推送的凭据（`teamai-reports` 在团队仓库里），例如在 `teamai init <team repo URL> --provider git` 之前配置好、带写权限的部署密钥。
+
 ## 在另一台机器上继续运行
 
 运行保存在启动它的那台机器的 TeamAI 数据目录里。要在别处接着运行，先发布它，再在另一台机器上继续。适用的情况：工具在运行中途用完了 token，把运行交给队友，或者 CI 里的运行失败了，你想在自己的机器上把它跑完。
@@ -286,7 +317,7 @@ teamai workflow resume <run>      # 在另一台机器上，位于同一个仓�
 
 已发布的运行只有所有者能继续。在另一个已有该运行的安装实例上，`resume` 和 `publish` 都返回 `not_owner`，带上所有者的用户名和安装实例 id。同一成员的两个安装实例显示相同的用户名，靠安装实例 id 区分。要接管这个运行，执行 `teamai workflow resume <run> --claim`。认领会替换本机的运行副本，并释放其他机器持有的租约。此后原所有者不能再发布或继续这个运行，除非它再认领回来。
 
-要在编程会话中继续这个运行，由 agent 执行 `teamai workflow resume <run> --driver skill`，加 `--claim` 则从所有者那里接管。它以同样的方式认领运行，然后在会话的运行模式下用 skill 驱动运行它，选项与 skill 启动相同：`--parallel`、`--hitl` 或 `--auto-approve`，以及 `--no-judge`。不带这些选项时，一次只运行一个步骤，agent 在回答可选关卡前会先问你。在无人值守的运行中，它像 `--auto-approve` 那样回答可选关卡，并在认领之前拒绝剩余步骤需要人参与的运行（`unattended_denied`）；已经执行过的审批或交互步骤不再计入，除非循环可能再次执行它。它的第一个回合在工作流有 prompt 步骤时提出宿主问题，并重新派发另一台机器持有租约的步骤。必须用本地驱动运行的工作流会以 `teamai workflow resume <run>` 交还给你。接管运行由你决定，所以 agent 执行这两条命令前都会先问你。
+要在编程会话中继续这个运行，由 agent 执行 `teamai workflow resume <run> --driver skill`，加 `--claim` 则从所有者那里接管。它以同样的方式认领运行，然后在会话的运行模式下用 skill 驱动运行它，选项与 skill 启动相同：`--parallel`、`--hitl` 或 `--auto-approve`，以及 `--no-judge`。不带这些选项时，一次只运行一个步骤，agent 在回答可选关卡前会先问你。在无人值守的运行中，它像 `--auto-approve` 那样回答可选关卡，并在认领之前拒绝剩余步骤需要人参与的运行（`unattended_denied`）；已经执行过的审批或交互步骤不再计入，除非循环可能再次执行它。已经结束的运行不需要任何人，所以从不因此被拒绝。无人值守的运行中会拒绝 `--hitl person`（`invalid_arguments`）：没有人会回答。它的第一个回合在工作流有 prompt 步骤或由会话评审时提出宿主问题，并重新派发另一台机器持有租约的步骤。必须用本地驱动运行的工作流会以 `teamai workflow resume <run>` 交还给你。接管运行由你决定，所以 agent 执行这两条命令前都会先问你。
 
 已发布的运行结束时，teamai 会发布它的结束状态，不带 `--sessions`。之后接手该运行的成员不会重新运行它的任何步骤。
 
@@ -294,11 +325,113 @@ teamai workflow resume <run>      # 在另一台机器上，位于同一个仓�
 
 带 `session: continue` 或 `session.from` 的步骤在另一台机器上会开一个新的 agent 会话，除非发布时加上 `--sessions`。运行在机器之间来回交接时，每台继续过会话的机器都要在下一次认领前用 `--sessions` 发布，这样下一个步骤能拿到所有对话轮次。[发布和认领](workflow-advanced.md#发布和认领)说明发布的状态包含什么、每个错误及下一步怎么做，以及如何从 CI 发布。
 
+### 把运行交给运行器
+
+`publish` 还会把运行中的运行设为待接手。之后在同一个业务仓库（同一个 `origin`）的检出目录中，第一个执行的 `teamai workflow resume --next` 会认领并驱动它。你自己启动运行，让 CI 运行器把它跑完：
+
+```console
+$ teamai workflow start ship-issue --inputs '{"issue":42}'        # 不带 --driver：只创建运行，不运行任何步骤
+{"data":{"run":"rba115c30f5a3b946","name":"ship-issue","status":"running","revision":1,"record":"published"}}
+$ teamai workflow publish rba115c30f5a3b946
+{"data":{"run":"rba115c30f5a3b946","publication":"published","stateRevision":1,"offered":true,"inFlight":[]}}
+$ gh workflow run teamai-runner.yml                                # 唤醒运行器，或等它的定时触发
+```
+
+在运行器上（[作业](#从-ci-接手交出的运行)）：
+
+```console
+$ teamai workflow resume --next --auto-approve
+✔ Claimed rba115c30f5a3b946 (ship-issue) from alice
+⚠ Step "review" was approved by auto_approve.
+{"data":{"done":{"run":"rba115c30f5a3b946","outcome":"succeeded","record":"published"},"cancelled":[]}}
+
+$ teamai workflow resume --next --auto-approve
+ℹ Left r482011be75fd0ad9 (release) offered for a person: only a person can answer the approval at ship
+{"data":{"idle":{"offered":1}}}      # 剩下的那个运行需要人参与，所以仍待接手
+```
+
+不带运行 id 的 `teamai workflow resume` 列出这个检出目录可以继续的运行，以及每个运行要执行的命令。下面是运行器接手 `ship-issue` 之前 bob 机器上的输出，其中有一个等待人回答的 alice 的运行，还有一个 bob 认领的运行：
+
+```console
+$ teamai workflow resume
+RUN                WORKFLOW        STATUS          OWNER                      WHERE
+r482011be75fd0ad9  release         needs a person  alice (install 4c514375…)  offered on teamai-reports, only a person can answer the approval at ship: a person runs teamai workflow resume r482011be75fd0ad9 --claim
+rba115c30f5a3b946  ship-issue      running         alice (install 4c514375…)  offered on teamai-reports: teamai workflow resume --next
+r89c346a218d2f5e9  nightly-report  running         this install               local: teamai workflow resume r89c346a218d2f5e9
+```
+
+在 alice 的机器上，被 bob 接手的运行会显示它在谁手里：
+
+```console
+r89c346a218d2f5e9  nightly-report  claimed  bob (install 6c4853e2…)  claimed on teamai-reports since 2026-10-28T00:26:42.741Z: teamai workflow resume r89c346a218d2f5e9 --claim takes it back
+```
+
+运行器缺少运行所需的东西时，会让运行继续待接手，而不是把它跑失败。比如 alice 设为待接手的 `release-docs`，剩余步骤是一个提示词步骤和一个签名步骤：
+
+```yaml
+# workflows/release-docs.yaml
+schemaVersion: v1alpha1
+name: release-docs
+description: Write the release notes, then sign the docs bundle.
+steps:
+  - id: notes
+    prompt: Write the release notes for the latest tag into NOTES.md.
+  - id: sign
+    needs: [notes]
+    requires: { env: [SIGNING_KEY] }
+    command: ./scripts/sign-docs.sh
+```
+
+作业没有设置 `SIGNING_KEY`、也没有安装 `claude` 的运行器上，`--next` 两个运行都不接手，并说明原因。列表也是如此：
+
+```console
+$ teamai workflow resume --next --tools default=claude --auto-approve
+ℹ Left r482011be75fd0ad9 (release) offered for a person: only a person can answer the approval at ship
+⚠ Left r814cea92baadffac (release-docs) offered: sign requires env SIGNING_KEY, which has no value here: set SIGNING_KEY in the environment, or declare it in the team repo with teamai env add SIGNING_KEY --secret and give it a value with teamai env set SIGNING_KEY; the prompt step notes runs on claude, which is not on PATH here: install claude, or pass --tools default=<tool> for one that is
+{"data":{"idle":{"offered":2}}}
+
+$ teamai workflow resume --tools default=claude
+RUN                WORKFLOW      STATUS           OWNER                      WHERE
+r482011be75fd0ad9  release       needs a person   alice (install 4c514375…)  offered on teamai-reports, only a person can answer the approval at ship: a person runs teamai workflow resume r482011be75fd0ad9 --claim
+r814cea92baadffac  release-docs  cannot run here  alice (install 4c514375…)  offered on teamai-reports, sign requires env SIGNING_KEY, which has no value here: set SIGNING_KEY in the environment, or declare it in the team repo with teamai env add SIGNING_KEY --secret and give it a value with teamai env set SIGNING_KEY; the prompt step notes runs on claude, which is not on PATH here: install claude, or pass --tools default=<tool> for one that is; then teamai workflow resume --next
+```
+
+像[该作业](#从-ci-接手交出的运行)那样，在作业的 `env` 中加上 `SIGNING_KEY` 并安装 `claude`，下一次 `--next` 就会接手它：
+
+```console
+$ teamai workflow resume --next --tools default=claude --auto-approve
+ℹ Left r482011be75fd0ad9 (release) offered for a person: only a person can answer the approval at ship
+✔ Claimed r814cea92baadffac (release-docs) from alice
+{"data":{"done":{"run":"r814cea92baadffac","outcome":"succeeded","record":"published"},"cancelled":[]}}
+```
+
+VM 上的 cron 作业如果没有设置 `TEAMAI_MODE`，就是有人值守，但没有终端，没人能回答 `ship` 处的审批。这时 `--next` 同样把 `release` 留给人：
+
+```console
+$ teamai workflow resume --next --tools default=claude     # crontab，未设置 TEAMAI_MODE
+ℹ Left r482011be75fd0ad9 (release) offered for a person: only a person can answer the approval at ship
+{"data":{"idle":{"offered":1}}}
+```
+
+`--next` 如何处理每个待接手的运行：
+
+| 待接手的运行 | 无人值守的 `--next`（CI，或 `TEAMAI_MODE=unattended`） | 有人值守的 `--next` |
+|---|---|---|
+| 剩余步骤都不需要人参与 | 接手 | 接手 |
+| 剩余的某个步骤有必需审批、是 `interactive`，或是没有默认值的选择 | 跳过：列为 `needs a person` | 在终端中接手；没有终端（如 cron）时跳过 |
+| 剩余的某个步骤要求的 env 在本机没有值 | 跳过：列为 `cannot run here` | 跳过 |
+| 剩余的某个提示词步骤在本机没有工具：`--tools`、`workflows.tools` 和你的 AI 工具都没有指定，或指定的工具不在 `PATH` 上 | 跳过：列为 `cannot run here` | 跳过 |
+| 你从本安装实例发布了它 | 跳过 | 跳过 |
+| 它在另一个业务仓库中工作 | 跳过 | 跳过 |
+| 另一个运行器刚刚抢先认领了它 | 接手下一个 | 接手下一个 |
+
+任何认领都会撤下运行的待接手状态：`--next`、在没有该运行的机器上执行 `resume <run>`、`resume <run> --claim`，或驱动的 `"claim": true`。你在发布它的机器上自己执行 `resume <run>` 也会撤下；再次发布即可重新留给运行器接手。因此不会有两个运行器驱动同一个运行。请在不再驱动该运行之后再发布，因为运行器可能立即接手。Dashboard 的[工作流运行页](dashboard.md#工作流运行workflow-runs)显示同样的这些运行。[把运行留给运行器接手](workflow-advanced.md#把运行留给运行器接手)说明 agent 会话适用的规则和每个错误。
+
 ## 运行记录
 
 开启[使用统计上报](reporting.md)时，每次运行都会向团队的 `teamai-reports` 分支发布一条保护隐私的记录：开始时一次，结束时一次。关闭后不发布任何记录，返回中也不带 `record`。记录存放在 `workflows/runs/<run id>.json`，以 run id 为键，重试的发布会更新同一条记录而不是产生副本。
 
-记录只包含：run id、工作流名、`sourceHash`、可选的 `teamRevision`、阶段（`start` 或 `end`）、驱动的 kind、运行启动时的模式（`runMode`）、状态、运行到达的 end（到达时才有）、未到达 end 就失败的运行的失败代码（仅限 teamai 设定的代码，如循环用完次数时的 `loop_exhausted`，或本地驱动找不到工具时的 `tool_unavailable`，不含失败消息）、开始和结束时间、时长、逐步条目（step 路径如 `check.classify`、agent、tool、model、outcome、tokens，以及驱动在 `next` 上发送了时该 pass 的 `runMode`——混合 agent 的运行会分别记录每步自己的字段；`tool` 仅在是本地驱动的工具之一时保留，`model` 是驱动报告的名称，仅在形如模型名时保留）、步骤汇总计数（succeeded、failed、skipped、cancelled）、累计已结算 attempt 数、运行交付的 pull request（`prs`），以及发布者用户名。`sourceHash` 标识实际运行的工作流和提示文件的精确字节。只有一个远端可达的团队提交同时保存父工作流和所有子工作流的这些精确字节时，才写入 `teamRevision`；本地或未推送的修改以及混合缓存版本都会省略它。每条条目都带 `pass` 编号，循环运行了多次的步骤每个 pass 各有一条条目。`for_each` 的项按该项自己运行的次数计 `pass`，所以前面某个 pass 的项较少时，项的 `pass` 可能比所属步骤的小。被取消步骤的条目 outcome 为 `cancelled`，被跳过的步骤没有 outcome。汇总计数按运行结束时的状态，每个步骤只计一次。从未开始的子工作流里的步骤不计入。提示词、命令文本、输入值、`env` 值、输出、diff、秘密值、本地工作区路径、会话 id 和主机名没有可落地的字段——记录由白名单构建，而不是从运行状态里过滤。
+记录只包含：run id、工作流名、`sourceHash`、可选的 `teamRevision`、`origin`（团队的定义，或[默认工作流](#默认工作流)及发布它的 teamai 版本）、阶段（`start` 或 `end`）、驱动的 kind、运行启动时的模式（`runMode`）、状态、运行到达的 end（到达时才有）、未到达 end 就失败的运行的失败代码（仅限 teamai 设定的代码，如循环用完次数时的 `loop_exhausted`，或本地驱动找不到工具时的 `tool_unavailable`，不含失败消息）、开始和结束时间、时长、逐步条目（step 路径如 `check.classify`、agent、tool、model、outcome、tokens，驱动在 `next` 上发送了时该 pass 的 `runMode`，以及该 pass 的产出（`outcomes`：它分支上的 commit 哈希、为它交付的拉取请求，以及 `teamai contribute` 在它的 attempt 中记录的经验 ID）——混合 agent 的运行会分别记录每步自己的字段；`tool` 仅在是本地驱动的工具之一时保留，`model` 是驱动报告的名称，仅在形如模型名时保留）、步骤汇总计数（succeeded、failed、skipped、cancelled）、累计已结算 attempt 数、运行交付的 pull request（`prs`），以及发布者用户名。`sourceHash` 标识实际运行的工作流和提示文件的精确字节。只有一个远端可达的团队提交同时保存父工作流和所有子工作流的这些精确字节时，才写入 `teamRevision`；本地或未推送的修改以及混合缓存版本都会省略它。每条条目都带 `pass` 编号，循环运行了多次的步骤每个 pass 各有一条条目。`for_each` 的项按该项自己运行的次数计 `pass`，所以前面某个 pass 的项较少时，项的 `pass` 可能比所属步骤的小。被取消步骤的条目 outcome 为 `cancelled`，被跳过的步骤没有 outcome。汇总计数按运行结束时的状态，每个步骤只计一次。从未开始的子工作流里的步骤不计入。提示词、命令文本、输入值、`env` 值、输出、diff、秘密值、本地工作区路径、会话 id 和主机名没有可落地的字段——记录由白名单构建，而不是从运行状态里过滤。
 
 条目的 `agent` 是该 pass 实际运行时观察到的组合：步骤的 `agent:` 定义及工具如何拿到它（工具自己读取 agent 文件时为 `main`，指令拼接到提示词前时为 `prompt`）、工具及其版本、启动时请求的模型和 effort、工具报告的模型、检出最近一次 pull 的团队提交以及之后是否改过已下发的文件、项目提交、TeamAI 版本和驱动的 kind。没有观察到的值不写。`fingerprint` 对定义、工具、模型、effort 和团队提交做哈希，fingerprint 相同的两个 pass 记录下来的这些部分相同。模型或团队提交未知，或改过已下发的文件时，不写 `fingerprint`。没有任何观察的 pass，以及旧版 TeamAI 写的记录，只带定义的名称。步骤运行期间，如果该检出最近一次 pull 已完整下发到步骤启动的工具，该工具以及它在同一检出中启动的会话都会跳过会话开始时的 pull，步骤因此保持它记录的团队提交。
 
@@ -359,6 +492,8 @@ self 模式下，工作流 worktree 中的团队文件是已提交的版本。�
 
 agent 运行 `teamai workflow start --describe <name> --driver skill`。回复说明如何启动运行：直接启动、先问本人一个问题，或交给本地驱动。这个问题涵盖输入、同时运行几个步骤、谁回答可选审批，以及是否评审。
 
+TeamAI 从宿主设置的会话变量得知会话所用的工具。找不到时（例如 Oh My Pi 或 Qoder），且有步骤指定了模型或需要评分，describe 会要求提供工具，agent 就用 `--tools default=<tool>` 再次 describe。之后 teamai 打印的每条命令都会带上它。运行会记住这个工具：评分步骤由它评审；teamai 为该工具安装 agent 时，步骤的模型也按它解析。
+
 启动后，每次回复都是一个 turn：agent 要做的 action、正在运行的步骤、上次调用以来发生的事，以及下一条要运行的命令。运行状态保存在 CLI 中，agent 在两次调用之间不需要记住任何东西。上下文压缩后或在新会话中，`teamai workflow next <run> --driver skill` 会打印当前 turn。如果另一个会话仍在驱动这次运行，它返回 `orchestrator_active`，由本人决定是否让本会话用 `--takeover` 接管。
 
 - 命令步骤在 TeamAI 于本机启动的后台进程中运行。
@@ -396,9 +531,171 @@ skill 驱动声明 `env: "commands"`（见[要求和限制](workflow-advanced.md
 
 ### 评审
 
-当步骤列出[评分器](scorers.md)，且本机安装了会话所用工具的受限评审器时，TeamAI 在后台评审每个被评分的 pass，会话把标签告诉本人。如果不想在本机评审这些步骤，本人选择不评审的启动选项（`--no-judge`）。负责编排的 agent 从不评审。
+当步骤列出[评分器](scorers.md)，且本机安装了会话所用工具的受限评审器时，TeamAI 在后台评审每个被评分的 pass，会话把标签告诉本人。本机没有会话所用工具的已验证评审器时（例如 Cursor），会话在运行结束后领取该运行的评审任务，在新的子 agent 中以 `best-effort` 隔离评审每个 pass。评分器要求 `verified` 的任务保持打开，留给其他 driver；会话的宿主不能启动子 agent 时，全部任务都这样留下。如果不想在本机评审这些步骤，本人选择不评审的启动选项（`--no-judge`）。负责编排的 agent 从不在自己的上下文中评审。
 
 ### 限制
 
 - 在 Windows 上，后台 runner 被杀掉后，它启动的命令会一直运行到结束。TeamAI 不会停止它。
 - 提示词步骤的 `timeout` 在会话下一次调用 `next` 或轮询时才被发现，而不是在超时的那一刻。
+
+## 默认工作流
+
+teamai 自带一些工作流，团队不用自己编写就能使用。目前只有一个：`session-close`。团队写一个同名文件就会取代它：
+
+```console
+$ teamai list workflows
+
+=== REPO WORKFLOWS ===
+  release-notes  (team)
+  session-close  (default)
+
+# 团队推送 workflows/session-close.yaml、你运行 teamai pull 之后
+$ teamai list workflows
+
+=== REPO WORKFLOWS ===
+  release-notes  (team)
+  session-close  (team)
+```
+
+同一个名字取第一个可运行的版本：项目的团队文件，其次用户级安装的团队文件，最后是 teamai 的默认工作流。默认工作流来自已安装的 teamai，从不写入团队仓库或工作流缓存；它和 `invoke` 相同的团队工作流一样会生成[工作流 skill](#工作流-skill)。团队文件没有可运行版本时，默认工作流继续生效，pull 会说明：
+
+```text
+⚠ [workflows] workflows/session-close.yaml has no runnable version, so teamai's default session-close stays in effect
+```
+
+`workflow start --describe` 用 `source`（`team` 或 `default`）说明启动的是哪一个。运行把它作为 `origin` 保存在状态和[运行记录](#运行记录)中：`{"source":"team"}` 与 `teamRevision` 并列，或 `{"source":"default","teamaiVersion":"0.29.0"}`。[仪表盘](dashboard.md#工作流运行workflow-runs)显示 `团队 7a6134a25e74` 或 `teamai 默认 0.29.0`。默认工作流的运行只能在 teamai 自带同一文件的机器上继续；否则以 `definition_mismatch` 拒绝，并说明两个版本。
+
+### session-close
+
+`session-close` 和本人一起收尾一个编程会话：把会话学到的东西分享为团队经验，发布它的转录，并为它评分。[摩擦提醒](knowledge.md#贡献知识)会提供它，本人也可以随时让 agent 运行它（“结束这个会话”“发布这个会话”“用 style 给它评分”）。
+
+```text
+inputs: { session: string, source: string, publish: boolean, scorers: [string], judge: here | driver }
+
+learning        interactive：会话的 agent 和本人一起运行 `teamai skill get share`
+                → { verdict: share, file, title, namespace }，或 { verdict: skip }，其余为空
+└─ contribute   只在 share 时运行。可选审批：Share "<title>" with the team?
+                → teamai contribute --file … --title … --namespace … --session-id <session>
+publish         只在 publish: true 时运行。必需审批：只有本人能回答
+                → teamai session push --scrub --session <session> --source <source>
+score           只在 judge: here 时运行，每个评分器一次 → teamai score --session <session> --scorer <scorer>
+score-driver    只在 judge: driver 时运行，每个评分器一次 → 会话的 agent 领取评审租约，best-effort 评审
+```
+
+`learning`、`publish` 和评分步骤互不等待。`scorers: []` 时不运行任何评审。定义文件是已安装包中的 `workflows/session-close.yaml`。
+
+agent 运行 describe，它为调用它的会话给每个输入提议一个 `value` 和一个 `why`。下面是在 Claude Code 会话中、团队使用默认策略时一次真实运行的输入：
+
+| 输入 | 提议值 | `why` |
+|---|---|---|
+| `session` | `"7c1e5a2b-…"` | The session to close: this one. |
+| `source` | `"claude-code"` | This session's tool, as teamai session list names it. |
+| `publish` | `true` | Archive this session's transcript, scrubbed, for the team. Proposed because the attended publish policy (the default) is ask. You confirm it again from your own terminal or the dashboard before it runs. |
+| `scorers` | `[]` | Scorers that judge this session now. None proposed: the attended scoring policy (the default) is off. Name any scorer to judge with it. |
+| `judge` | `"here"` | claude is installed here, so teamai's own judge scores it. |
+
+提议值取决于团队的[发布策略](sharing.md#会话)和[评分策略](scorers.md#已结束的会话)，以及这台机器：
+
+| 输入 | 情况 | 提议值 |
+|---|---|---|
+| `publish` | 有人值守的发布策略为 `ask`（默认） | `true` |
+| | `off`；或 `auto`，会话空闲 6 小时后反正会发布 | `false` |
+| `scorers` | 有人值守的评分策略为 `ask` | 设置了 `sessions: true` 且抽样选中该会话的评分器，与 `auto` 下后台评审选中的相同 |
+| | `off` 或 `auto` | `[]` |
+| | `judge: driver`，且某评分器要求 `verified` 隔离 | 不提议该评分器，`why` 说明是哪个文件要求的 |
+| `publish`、`scorers` | teamai 不读取其会话的工具 | `false`、`[]` |
+| `judge` | 本机装有 teamai 能运行的评审工具（claude、codex、opencode、codebuddy） | `here` |
+| | 没有，例如只装了 Cursor 的机器 | `driver` |
+| `session`、`source` | describe 找不到 agent 会话 | 不提议：由本人给出 |
+
+启动前，本人可以保留、修改或清空每个值。几个例子：
+
+```text
+# 来自摩擦提醒，Claude Code，默认策略
+agent   proposes {"session":"7c1e…","source":"claude-code","publish":true,"scorers":[],"judge":"here"}
+person  go ahead, and share the readiness probe fix
+agent   learning   → share "Delay the payments readiness probe until the cache warms"
+        contribute → answers yes (recommended start) → learnings/delay-the-payments-readiness-probe-…md on teamai-learnings
+        publish    → "Only you can answer this approval"; the person clicks yes in teamai dashboard
+                   → session pushed, scrubbed, to teamai-reports. Run succeeded.
+
+# 手动启动，加一个抽样没选中的评分器，机器上只有 Cursor
+person  close this session and score it with style
+agent   proposes {"session":"7c1e…","source":"cursor","publish":false,"scorers":[],"judge":"driver"}
+person  add style
+agent   starts with "scorers":["style"] → score-driver: the agent takes the judge lease for style, best-effort
+
+# 分享并发布，不评分
+agent   proposes {…,"publish":true,"scorers":["review-quality"],"judge":"here"}
+person  share it and publish it, but don't score it
+agent   starts with "scorers":[] → score succeeds at once with no label
+
+# 没什么可分享，只归档转录
+person  nothing to share, just archive it
+agent   learning → { verdict: skip }, the rest empty: contribute is skipped and asks nothing; publish still asks the person
+```
+
+谁回答每个审批：
+
+| 审批 | 由谁回答 |
+|---|---|
+| `contribute`（可选） | 推荐启动（`--hitl recommend`）下由 agent 回答；选“ask me at optional approvals”（`--hitl person`）时由本人回答；选“answer optional approvals automatically”（`--auto-approve`）时回答 yes |
+| `publish`（必需） | 只有本人：在自己的终端运行 `teamai workflow respond <run> publish yes --pass 1`，或在 `teamai dashboard` 中点 yes。来自 agent 会话的回答以 `agent_in_path` 拒绝 |
+
+无人值守的会话从不提供 `session-close`，无人值守的 describe 也会拒绝它：`invoke: ask` 需要有人在场。
+
+### 覆盖默认工作流
+
+从包里自带的文件开始，修改、推送，再 pull：
+
+```bash
+cp "$(npm root -g)/teamai-cli/workflows/session-close.yaml" workflows/session-close.yaml
+```
+
+对名字和类型与默认工作流相同的输入，describe 仍然提议值；其他输入留给本人填写：
+
+| 你的 `workflows/session-close.yaml` | describe 提议 |
+|---|---|
+| 五个输入不变，步骤或提示词不同 | 全部五个 |
+| 新增 `ticket: string` | 那五个；`ticket` 由本人给出 |
+| 只保留 `session` 和 `source` | 这两个 |
+| 把 `session` 改名为 `sessionId`，或把 `scorers` 改为 `string` | 除它之外的全部 |
+| 设置 `invoke: deny` | 不提议：摩擦提醒恢复为 `teamai skill get share` |
+
+在会话处理的工单上留言：保留默认工作流，加一个输入，
+
+```yaml
+inputs: { session: string, source: string, publish: boolean, scorers: [string], judge: here | driver, ticket: string }
+```
+
+再在默认工作流的步骤之后加一个步骤：
+
+```yaml
+  - id: link
+    needs: [contribute]
+    command: 'gh issue comment "$TICKET" --body "Shared as a team learning: $TITLE"'
+    env: { TICKET: "{{ inputs.ticket }}", TITLE: "{{ steps.learning.outputs.title }}" }
+```
+
+本人什么都不分享时，`link` 和 `contribute` 一起被跳过。命令里含有 `: ` 时要加引号，否则 YAML 会把它读成映射，pull 会保留默认工作流。
+
+只分享经验，每条都由本人批准，从不发布或评分：
+
+```yaml
+schemaVersion: v1alpha1
+name: session-close
+description: Share what this session taught as a team learning, once the person approves it. Use when the person asks to close the session or share a learning.
+invoke: ask
+inputs: { session: string, source: string }
+steps:
+  - id: learning
+    interactive: true
+    prompt: "Run `teamai skill get share` and follow it with the person for the {{ inputs.source }} session {{ inputs.session }}. If the person finds nothing worth sharing, return verdict skip, with an empty title, file and namespace. Otherwise write the learning to a file outside the repository and return verdict share, its path, its title, and the learnings namespace (an empty string for the shared root)."
+    output: { verdict: share | skip, title: string, file: string, namespace: string }
+  - id: contribute
+    needs: [learning]
+    if: steps.learning.outputs.verdict == 'share'
+    approve: { message: "Share \"{{ steps.learning.outputs.title }}\" with the team?", required: true }
+    command: teamai contribute --file "$FILE" --title "$TITLE" --namespace "$NS" --session-id "$SESSION"
+    env: { FILE: "{{ steps.learning.outputs.file }}", TITLE: "{{ steps.learning.outputs.title }}", NS: "{{ steps.learning.outputs.namespace }}", SESSION: "{{ inputs.session }}" }
+```

@@ -37,8 +37,8 @@ Inside a workflow step, every `teamai workflow` command that changes a run answe
 
 ## Env and secrets
 
-A step gets the team env keys its `requires.env` lists, and no other team key. A key with no value on this machine fails the step `missing_env` before it runs, and the message names the `teamai env set` command. A CI job exports each secret under its key name instead. TeamAI masks the value of every key in `env/secrets.yaml` in run files and output.
+A step gets the team env keys its `requires.env` lists, and no other team key. A key with no value on this machine fails the step `missing_env` before it runs; the message offers `teamai env set` only for a key the team declares, and otherwise the environment, or `teamai env add KEY --secret` to declare it. A CI job exports each secret under its key name instead. TeamAI masks the value of every key in `env/secrets.yaml` in run files and output.
 
 ## CI
 
-When you set up a CI job that starts a run, read `references/ci.md`.
+When you set up a CI job that starts a run, or one that takes the runs members offer, read `references/ci.md`.

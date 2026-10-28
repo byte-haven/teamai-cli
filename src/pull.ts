@@ -28,7 +28,7 @@ import {
   deliveredDocFiles, describeLinkedDocsRoot, isLinkedDocsRoot, isTeamDocsDirectory, keepDocsSearchWhitelist, listStaleDocDirectories, membersDocs,
   resolveDesiredDocs, resolveDocsDestination,
 } from './resources/docs.js';
-import { isToolInstalledForConfig, ResourceHandler } from './resources/base.js';
+import { ResourceHandler } from './resources/base.js';
 import { CODEX_TOOL, mayDeleteSkillCopy, skillOrigin } from './resources/skills.js';
 import { installOf, locate, ownOf, SHARED_AGENT_SKILLS_PATH, writable, writesOf } from './locate.js';
 import { describeToolHomeChange, recordToolHomes } from './tool-home-record.js';
@@ -51,9 +51,10 @@ import {
   TEAMAI_RECALL_RULES_START,
   TEAMAI_RECALL_RULES_END,
   CultureFrontmatterSchema,
-  resolveToolBaseDir,
+  resolveBaseDir,
   resolveHookScope,
   getDataHome,
+  getTeamaiHomeDir,
   getProjectSearchIndexPath,
   isRecallEnabled,
   isUsageReportEnabled,
@@ -421,7 +422,7 @@ async function sweepSharedSkillCopies(
   ledger: DeliveryLedger | undefined,
   scopeLabel: string,
 ): Promise<string[]> {
-  const sharedDir = path.join(resolveToolBaseDir(CODEX_TOOL, localConfig), SHARED_AGENT_SKILLS_PATH);
+  const sharedDir = path.join(resolveBaseDir(localConfig), SHARED_AGENT_SKILLS_PATH);
   const removed: string[] = [];
   for (const name of await listDirs(sharedDir)) {
     if (BUILTIN_SKILL_NAMES.has(name) || !swept(name)) continue;
@@ -659,9 +660,8 @@ async function cleanupTombstonedResources(
         if (rulesDir === undefined) continue;
         typeDir = rulesDir.path;
       } else {
-        if (!await isToolInstalledForConfig(tool, dir, localConfig)) continue;
-        if (isAgentExcluded(localConfig, tool)) continue;
-        typeDir = path.join(resolveToolBaseDir(tool, localConfig), dir);
+        const unhandled: never = type;
+        return unhandled;
       }
       // OMP's copy of a namespaced rule is flat (#946). A file of that name
       // may be the member's own, so only its record makes it teamai's.
@@ -1411,7 +1411,9 @@ async function pullForScope(
     pullSpin.fail(reason);
     log.persist(reason);
     if (result) { result.teamRepoFailed = true; result.delivery = 'failed'; }
-    if (localConfig.repo.ref !== undefined || options.teamRef !== undefined || e instanceof DetachedRecoveryError) process.exitCode = 1;
+    // A person's pull reports the failure to its caller; a hook's must never fail the session (#1500).
+    const startedByPerson = options.interactive === true && !options.gitHook;
+    if (startedByPerson || localConfig.repo.ref !== undefined || options.teamRef !== undefined || e instanceof DetachedRecoveryError) process.exitCode = 1;
     if (options.gitHook && localConfig.scope === 'project') {
       const { recordGitHookFailure } = await import('./git-hook.js');
       const at = new Date().toISOString();
@@ -2538,16 +2540,16 @@ async function pullForScope(
   if (!options.silent && !options.dryRun && desiredSkillNames) {
     try {
       const YAML = (await import('yaml')).default;
-      const { listFiles, readFileSafe } = await import('./utils/fs.js');
+      const { listFiles: listStatsFiles, readFileSafe: readStatsFile } = await import('./utils/fs.js');
       const { getRecommendations, displayRecommendations } = await import('./skill-recommend.js');
       // stats/ is read from the refreshed reports worktree (see resolveReportsReadRoot).
       const reportsRoot = await resolveReportsReadRoot();
       const statsDir = reportsRoot ? path.join(reportsRoot, 'stats') : undefined;
-      const files = statsDir ? await listFiles(statsDir) : [];
+      const files = statsDir ? await listStatsFiles(statsDir) : [];
       const teamStats = [];
       for (const file of files) {
         if (!file.endsWith('.yaml')) continue;
-        const content = await readFileSafe(path.join(statsDir!, file));
+        const content = await readStatsFile(path.join(statsDir!, file));
         if (!content) continue;
         try {
           const parsed = YAML.parse(content);
@@ -2780,8 +2782,8 @@ async function syncManagedInstructions(
     if (!dryRun && !opencodeFallback && targets.some((target) => target.tools.includes('opencode'))
       && Object.values(blocks).some(Boolean) && !await opencodeDeliversThroughPlugin(config, localConfig)) {
       const { opencodeContextReference, readOpencodeInstructionList } = await import('./resources/opencode-config.js');
-      const target = targets.find((target) => target.tools.includes('opencode'))!;
-      const { config: file, entry } = opencodeContextReference(target.path, localConfig.scope, resolveToolBaseDir('opencode', localConfig));
+      const target = targets.find((candidate) => candidate.tools.includes('opencode'))!;
+      const { config: file, entry } = opencodeContextReference(target.path, localConfig.scope, resolveBaseDir(localConfig));
       opencodeReady = (await readOpencodeInstructionList(file))?.includes(entry) ?? false;
     }
   } catch (e) {
@@ -3342,7 +3344,17 @@ export async function pull(
   unwritten.push(...await reconcileCoAuthorAllScopes(reconcileUser, reconcileProject, options, deliveryRecorder));
 
   // 3.8. Reconcile the team auto-compact threshold into each tool's own config.
-  await reconcileAutoCompact(reconcileUser ?? reconcileProject, options);
+  //      The user scope decides when there is one, also when this pull skipped
+  //      or only inherited it. A contended one is left to the next pull: handing
+  //      the decision to the project would flip the value.
+  const userScope = activeUserConfig ?? inheritedUserConfig;
+  if (userScope) {
+    if (!contended.has(userScope)) await reconcileAutoCompact(userScope, options);
+  } else if (projectMode && !inheritUserScope) {
+    await reconcileAutoCompactPastSkippedUser(reconcileProject, options);
+  } else {
+    await reconcileAutoCompact(reconcileProject, options);
+  }
 
   // 4. Auto-report usage data to all active scopes. Skill usage lives in each
   //    scope's own file (`<dataHome>/usage.jsonl`, the user scope's
@@ -3353,7 +3365,7 @@ export async function pull(
   if (!options.dryRun && !options.inline && !pendingUsageReport) {
     pendingUsageReport = (async () => {
       try {
-        const { reportUsageToTeam } = await import('./team-push.js');
+        const { reportUsage } = await import('./team-push.js');
         const { truncateUsageAfterReport, readUsageEvents, capUsageEvents } = await import('./usage-tracker.js');
         const targets: Array<{ repoPath: string; username: string; opts: { skipTruncate: true; selfConfig: LocalConfig } }> = [];
         // Per-target opt-out (teamai.yaml `usageReport: false`, or the member's
@@ -3406,14 +3418,14 @@ export async function pull(
         // still truncates, even if pull has already stopped waiting.
         for (const t of targets) {
           const eventCount = (await readUsageEvents(t.opts.selfConfig)).length;
-          let reported = false;
+          let usageReported = false;
           try {
-            reported = await reportUsageToTeam(t.repoPath, t.username, t.opts);
-            if (reported && eventCount > 0) await truncateUsageAfterReport(eventCount, t.opts.selfConfig);
+            usageReported = await reportUsage(t.repoPath, t.username, t.opts) !== 'unreported';
+            if (usageReported && eventCount > 0) await truncateUsageAfterReport(eventCount, t.opts.selfConfig);
           } catch (e) {
             log.error(`Auto-report to ${t.repoPath} skipped: ${(e as Error).message}`);
           } finally {
-            reportOutcomes.set(t.opts.selfConfig, { reported, at: new Date().toISOString() });
+            reportOutcomes.set(t.opts.selfConfig, { reported: usageReported, at: new Date().toISOString() });
           }
           // Drain queued workflow run records (#1083): a publication that
           // failed at run start/end is retried here, once per pull.
@@ -3820,10 +3832,10 @@ async function reportPostPullChecks(
     // tool, agents parse every spec — so the cheap ones still get to run.
     const { local, results } = await withTimeout(
       (async () => {
-        const local = (await buildChecks(ctx, 'pull'))
+        const localChecks = (await buildChecks(ctx, 'pull'))
           .filter((c) => c.source === 'local')
           .filter((c) => !c.reportedByPull || !reported.has(c.reportedByPull));
-        return { local, results: await runChecks(local) };
+        return { local: localChecks, results: await runChecks(localChecks) };
       })(),
       POST_PULL_CHECKS_TIMEOUT_MS,
       `Post-pull checks are still running after ${POST_PULL_CHECKS_TIMEOUT_MS}ms`,
@@ -4089,6 +4101,26 @@ async function scopeEnv(localConfig: LocalConfig, teamEnvs: Map<LocalConfig, Tea
   const teamEnv = await resolveTeamEnv(localConfig);
   teamEnvs.set(localConfig, teamEnv);
   return teamEnv;
+}
+
+/**
+ * The auto-compact step of a workspace pull that skipped the user scope. The
+ * user scope still decides when it is set up. Its config and clone are read
+ * under its sync lock, held for this step only; while another process holds
+ * it, the step is left to the next pull.
+ */
+async function reconcileAutoCompactPastSkippedUser(projectConfig: LocalConfig | null, options: GlobalOptions): Promise<void> {
+  if (options.dryRun) return;
+  const lock = path.join(getTeamaiHomeDir(), SYNC_LOCK_FILENAME);
+  if (!(await acquireLock(lock))) {
+    log.debug('[autocompact] skipped: another teamai process holds the user scope\'s sync lock; the next pull retries');
+    return;
+  }
+  try {
+    await reconcileAutoCompact((await loadLocalConfigForScope('user')) ?? projectConfig, options);
+  } finally {
+    await releaseLock(lock);
+  }
 }
 
 /**

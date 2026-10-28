@@ -12,15 +12,14 @@ import {
   TEAMAI_AGENT_HOOK_PREFIX,
   getManagedHooksPath,
   legacyManagedHooksPath,
-  getCopilotHome,
+  resolveBaseDir,
   resolveHookScope,
   resolveLegacyProjectHookScope,
-  resolveToolBaseDir,
   scopedToolPaths,
   hookToolPathsForConfig,
   toolGateRoot,
 } from './types.js';
-import type { HookDef, TeamaiConfig, LocalConfig, ManagedMcpManifest, Scope } from './types.js';
+import type { HookDef, TeamaiConfig, LocalConfig, ManagedMcpManifest, Scope, ToolId } from './types.js';
 import {
   CODEX_TOOL_ID,
   DEFAULT_CODEX_ROOT,
@@ -28,6 +27,7 @@ import {
   getDataHome,
   isGitExcludeEnabled,
   getTeamaiHome,
+  getBusinessRoot,
   isAgentExcluded,
   isSelfMode,
   managedMcpManifestKey,
@@ -36,9 +36,11 @@ import {
   resolveGitExclude,
   resolveToolRootDir,
 } from './types.js';
-import { builtinHookDefs, applyBuiltinOverride, getRawDispatchCommand, skipToolsWithoutShell } from './builtin-hooks.js';
+import { builtinHookDefs, applyBuiltinOverride, getCodebuddyTeamHookDispatchCommand, getRawDispatchCommand, skipToolsWithoutShell } from './builtin-hooks.js';
+import { encodeCodebuddyProjectGate, isCodebuddyTeamGateForProject, parseCodebuddyTeamGate, regateCodebuddyTeamHookCommand } from './codebuddy-team-hooks.js';
 import type { BuiltinHookOverride } from './builtin-hooks.js';
 import { parseTeamHooks, readBuiltinOverride, resolveTeamHooks, teamHookToDef } from './resources/hooks.js';
+import { recordAppliedTeamHooks } from './team-hook-bridges.js';
 import { entryLayout } from './namespaced-entries.js';
 import { historicalContents } from './utils/team-history.js';
 import { getUserHome } from './utils/home.js';
@@ -51,7 +53,7 @@ import {
 import { codexDispatcherCheckouts, codexDispatcherProjects, dispatchedCodexHooks, isCodexTeamHookDispatcher, reconcileCodexDispatchers, runsFromCodexDispatcher, setCodexDispatcherHooks } from './codex-team-hooks.js';
 import type { CodexTeamHook } from './codex-team-hooks.js';
 import { channelsOf, hookFormatOf, hookSettingsFormatOf, type HookAdapterId, type HookFormat } from './tools.js';
-import { earlierHookAdapterDir, hookSettingsFile } from './locate.js';
+import { earlierHookAdapterDir, hookSettingsFile, installOf, locate, openclawWorkspaceDir, ownOf, workspaceHooksOf } from './locate.js';
 import { toolHome } from './tool-home.js';
 
 export { claudeHookOtherHostSkip };
@@ -345,6 +347,8 @@ export interface ReconcileHooksOptions {
    * from `teamHookHistory`; a matching command alone is not ownership.
    */
   teamOnly?: boolean;
+  /** Render CodeBuddy project hooks through its Windows IDE/CLI dual-runner dispatcher. */
+  codebuddyDualRunner?: boolean;
   /** Shared main-checkout ownership to reconcile before changing this file. */
   mainCheckout?: MainCheckoutHooks;
   /** The team's hooks at every revision, to recognize entries the manifest does not record (#993). */
@@ -605,8 +609,8 @@ export function getToolCheckouts(manifest: SharedHooksManifest, tool: string): s
 
 export function setToolCheckouts(manifest: SharedHooksManifest, tool: string, checkouts: string[]): void {
   if (Array.isArray(manifest.checkouts)) {
-    const checkouts = manifest.checkouts;
-    manifest.checkouts = Object.fromEntries(MAIN_CHECKOUT_TEAM_HOOK_TOOLS.map((tool) => [tool, [...checkouts]]));
+    const existingCheckouts = manifest.checkouts;
+    manifest.checkouts = Object.fromEntries(MAIN_CHECKOUT_TEAM_HOOK_TOOLS.map((t) => [t, [...existingCheckouts]]));
   } else if (!manifest.checkouts) {
     manifest.checkouts = {};
   }
@@ -750,12 +754,12 @@ function cmdProjectGate(root: string): string {
 /**
  * Keep a project-scope team hook from firing in every project on the machine.
  *
- * Every tool runs hook commands through a POSIX shell on every platform
- * (WorkBuddy's bundled MSYS sh, CodeBuddy's required Git Bash, `bash -lc` for
- * the rest), so the gate is always the POSIX form. Outside the project it is a
- * no-op that exits 0 and inside it the payload's own status is passed through:
- * a gate mismatch that returned non-zero would make CodeBuddy read the hook as
- * `allowed:false` and BLOCK every UserPromptSubmit outside the project.
+ * Most tools run the gate through a POSIX shell (WorkBuddy's bundled MSYS sh,
+ * `bash -lc` for the rest), so their gate is the POSIX form. CodeBuddy's
+ * Windows project hooks use their dedicated dispatcher instead because the IDE
+ * and CLI parse the same settings entry with different shells. Outside the
+ * project a gate is a no-op that exits 0; inside it the payload's own status
+ * is passed through.
  *
  * A Windows root is tested in both spellings. The shell names its cwd the MSYS
  * way (`/c/proj`); the native form is kept because it is what previous versions
@@ -793,6 +797,8 @@ function gateTeamHookCommand(command: string, projectRoot: string | undefined, c
  * `childRoots` (#913); null when it carries no gate this renderer writes.
  */
 function regateTeamHookCommand(command: string, projectRoot: string, childRoots: readonly string[]): string | null {
+  const codebuddy = regateCodebuddyTeamHookCommand(command, projectRoot, childRoots);
+  if (codebuddy !== null) return codebuddy;
   const [head, tail] = gateTeamHookCommand('\0', projectRoot).split('(\0)');
   if (!command.startsWith(head) || !command.endsWith(tail)) return null;
   const run = command.slice(head.length, command.length - tail.length);
@@ -884,12 +890,14 @@ function heldEntryCheck(
 /** Recognise a project gate written by either renderer (entries outlive a platform switch). */
 function isGatedForProject(command: string, projectRoot: string): boolean {
   const root = canonicalProjectRoot(projectRoot);
-  return command.startsWith(`if [ "$PWD" = ${shellQuote(root)} ]`)
+  return isCodebuddyTeamGateForProject(command, root)
+    || command.startsWith(`if [ "$PWD" = ${shellQuote(root)} ]`)
     || command.startsWith(cmdProjectGate(root));
 }
 
 function isProjectGatedCommand(command: string): boolean {
-  return command.startsWith('if [ "$PWD" = ') || command.startsWith('cd| findstr ');
+  return parseCodebuddyTeamGate(command) !== null
+    || command.startsWith('if [ "$PWD" = ') || command.startsWith('cd| findstr ');
 }
 
 /**
@@ -942,7 +950,7 @@ function gatedProjectRoot(command: string): string | null {
  * HOME, which every worktree reads from its first session. Every other tool
  * keeps its team hooks in HOME behind a `$PWD` gate.
  */
-const MAIN_CHECKOUT_TEAM_HOOK_TOOLS = ['claude', 'codex'] as const;
+const MAIN_CHECKOUT_TEAM_HOOK_TOOLS = ['claude', 'codex'] as const satisfies readonly ToolId[];
 
 /** Where a non-self project scope keeps Claude/Codex team hooks. */
 export interface MainCheckoutHooks {
@@ -1479,12 +1487,26 @@ function scopedTeamDefs(
   tool: string,
   legacyGuard = false,
   childRoots: readonly string[] = [],
+  codebuddyDualRunner = false,
 ): HookDef[] {
   const prepared = teamDefs.map((def) => ({
     ...def,
     command: skipWhenAnotherHostLoadsClaudeSettings(def, tool, legacyGuard),
   }));
   if (!projectRoot) return prepared;
+  if (tool === 'codebuddy' && process.platform === 'win32' && codebuddyDualRunner) {
+    const encodedGate = encodeCodebuddyProjectGate(canonicalProjectRoot(projectRoot), childRoots.map(canonicalProjectRoot));
+    return prepared.map((def) => ({
+      ...def,
+      command: getCodebuddyTeamHookDispatchCommand(
+        def.event,
+        def.key,
+        encodedGate,
+        Buffer.from(def.command, 'utf8').toString('base64url'),
+        def.timeout,
+      ),
+    }));
+  }
   return prepared.map((def) => ({ ...def, command: gateTeamHookCommand(def.command, projectRoot, childRoots) }));
 }
 
@@ -1494,10 +1516,11 @@ function manifestRecordsForTool(
   removeAll: boolean,
   projectRoot?: string,
   childRoots: readonly string[] = [],
+  codebuddyDualRunner = false,
 ): ManagedHookRecord[] {
   if (removeAll) return [];
   // The command as the file holds it, the children's gate included (#913).
-  return teamDefsForTool(scopedTeamDefs(teamDefs, projectRoot, tool, false, childRoots), tool).map((d) => ({
+  return teamDefsForTool(scopedTeamDefs(teamDefs, projectRoot, tool, false, childRoots, codebuddyDualRunner), tool).map((d) => ({
     id: d.key,
     event: d.event,
     ...(d.matcher && d.matcher !== '*' ? { matcher: d.matcher } : {}),
@@ -1931,9 +1954,9 @@ export async function copilotBuiltinInstalled(event: string, matcher: string, pr
   const def = copilotBuiltinDef(event, matcher);
   if (!def) return false;
   const expected = toCopilotEntry(def);
-  const dirs = [path.join(getCopilotHome(), 'hooks')];
+  const dirs = [path.join(toolHome(COPILOT_TOOL_ID), 'hooks')];
   const project = projectConfig && (process.env.COPILOT_PROJECT_DIR?.trim()
-    || (projectConfig.scope === 'project' ? resolveToolBaseDir(COPILOT_TOOL_ID, projectConfig) : undefined));
+    || (projectConfig.scope === 'project' ? resolveBaseDir(projectConfig) : undefined));
   if (project) dirs.push(path.join(project, '.github', 'hooks'));
   for (const dir of dirs) {
     for (const name of await readdir(dir).catch(() => [] as string[])) {
@@ -1951,9 +1974,9 @@ export async function copilotBuiltinInstalled(event: string, matcher: string, pr
  * directory, whichever project configured its filename.
  */
 export async function removeCopilotGlobalBuiltins(): Promise<void> {
-  const dir = path.join(getCopilotHome(), 'hooks');
+  const dir = path.join(toolHome(COPILOT_TOOL_ID), 'hooks');
   const files = await readdir(dir).catch(() => [] as string[]);
-  for (const name of files.filter(name => name.endsWith('.json')).sort()) {
+  for (const name of files.filter(f => f.endsWith('.json')).sort()) {
     const file = path.resolve(dir, name);
     const json = await readJson<CopilotHooksJson>(file);
     if (json?.version === COPILOT_HOOK_SCHEMA_VERSION && json.hooks) {
@@ -2620,7 +2643,8 @@ export async function reconcileHooks(
     await writeJson(expandHome(opts.manifestPath), manifest);
   }
   const allPriorRecords = manifest?.[tool] ?? [];
-  const scopedDefs = scopedTeamDefs(teamDefs, opts.teamHookProjectRoot, tool, false, opts.teamHookChildRoots);
+  const renderCodebuddyWindows = tool === 'codebuddy' && process.platform === 'win32' && opts.codebuddyDualRunner === true;
+  const scopedDefs = scopedTeamDefs(teamDefs, opts.teamHookProjectRoot, tool, false, opts.teamHookChildRoots, renderCodebuddyWindows);
   const projectRecords = opts.teamHookProjectRoot
     ? allPriorRecords.filter((r) => isGatedForProject(r.command, opts.teamHookProjectRoot!))
     : allPriorRecords;
@@ -2672,7 +2696,7 @@ export async function reconcileHooks(
       return index === undefined ? record : { ...record, codexEntryIndex: index };
     };
     const records = [
-      ...codex?.records ?? manifestRecordsForTool(teamDefs, tool, !!opts.removeAll, opts.teamHookProjectRoot, opts.teamHookChildRoots),
+      ...codex?.records ?? manifestRecordsForTool(teamDefs, tool, !!opts.removeAll, opts.teamHookProjectRoot, opts.teamHookChildRoots, renderCodebuddyWindows),
       ...heldRecords.filter((r) => keptHeld.has(r)).map((r) => followCodexMove({ ...r, command: keptHeld.get(r)! })),
     ];
     const prev = manifest[tool] ?? [];
@@ -2939,16 +2963,15 @@ async function clearEarlierHomeHooks(target: {
  * writes exactly one copy, in the user agent dir, matching the OpenCode
  * plugin policy and the settings.json hooks of every other tool (which also
  * live in HOME and gate on the `cwd` fed to hook-dispatch). Install only when
- * ~/.omp exists, so a machine without OMP never grows a config dir.
+ * ~/.omp or OMP's moved agent dir exists, so a machine without OMP never grows a config dir.
  */
 async function reconcileOmpExtension(removeAll = false): Promise<void> {
-  const home = getUserHome();
   const { injectOmpHooks, removeOmpHooks } = await import('./omp-hooks.js');
   if (removeAll) {
     await removeOmpHooks();
     return;
   }
-  if (await pathExists(path.join(home, '.omp'))) {
+  if (await pathExists(path.join(getUserHome(), '.omp')) || await pathExists(toolHome('omp'))) {
     await injectOmpHooks();
   }
 }
@@ -3065,10 +3088,11 @@ export async function injectHooksToAllTools(toolPaths: Record<string, { settings
       } catch (e) {
         log.warn(`Failed to inject hook into ${tool}: ${(e as Error).message}`);
       }
-    } else if (OPENCLAW_TOOLS.has(tool)) {
+    } else if (tool === 'openclaw') {
+      // Only OpenClaw itself, as in reconcileHooksToAllTools: a claw variant here would overwrite OpenClaw's handler with its own --tool.
       try {
         const { injectOpenClawHooks } = await import('./openclaw-hooks.js');
-        await injectOpenClawHooks(undefined, tool);
+        await injectOpenClawHooks(tool);
       } catch (e) {
         log.warn(`Failed to inject OpenClaw hook into ${tool}: ${(e as Error).message}`);
       }
@@ -3141,7 +3165,7 @@ export async function reconcileHooksToAllTools(
   teamDefs: HookDef[],
   manifestPath: string,
   opts: {
-    removeAll?: boolean; builtinOverride?: BuiltinHookOverride; filterAgents?: string[]; settingsOnly?: boolean; installedBaseDir?: string; teamHookProjectRoot?: string; teamHookChildRoots?: readonly string[]; heldTeamHookIds?: readonly string[]; scope?: Scope; builtinsOnly?: BuiltinsOnly; mainCheckout?: MainCheckoutHooks | null; teamHookHistory?: TeamHookHistory;
+    removeAll?: boolean; builtinOverride?: BuiltinHookOverride; filterAgents?: string[]; settingsOnly?: boolean; installedBaseDir?: string; teamHookProjectRoot?: string; /** The project key OpenCode/OMP record their applied hooks under; self mode's business repo has no partition root (#1492). */ teamHookBridgeRoot?: string; teamHookChildRoots?: readonly string[]; heldTeamHookIds?: readonly string[]; scope?: Scope; builtinsOnly?: BuiltinsOnly; mainCheckout?: MainCheckoutHooks | null; teamHookHistory?: TeamHookHistory; codebuddyDualRunner?: boolean;
     /**
      * The active config's `toolRoots`, so the gate probes a member's recorded
      * root rather than the path's two-segment shape (see `toolGateRoot`).
@@ -3212,8 +3236,7 @@ export async function reconcileHooksToAllTools(
     if (tool === 'hermes') {
       if (opts.settingsOnly) continue;
       try {
-        const { getHermesHome } = await import('./hermes-home.js');
-        const hermesRoot = getHermesHome();
+        const hermesRoot = toolHome('hermes');
         if (opts.removeAll) {
           const { removeHermesHooks } = await import('./hermes-hooks.js');
           await removeHermesHooks();
@@ -3231,20 +3254,20 @@ export async function reconcileHooksToAllTools(
     // handler.ts pair under the resolved workspace dir. Route it to that
     // adapter, which no-ops when the workspace cannot be resolved, so an
     // uninstalled OpenClaw never grows a config dir. Only `openclaw` itself:
-    // resolveOpenclawWorkspaceDir resolves the OpenClaw workspace, so routing
+    // `openclawWorkspaceDir` resolves the OpenClaw workspace, so routing
     // the other claw variants here would make them overwrite that one handler
     // with each other's --tool value.
     if (tool === 'openclaw') {
       if (opts.settingsOnly) continue;
       try {
         if (opts.removeAll) {
-          const { removeOpenClawHooks, removeOpenClawHookEntry, resolveOpenclawWorkspaceDir } = await import('./openclaw-hooks.js');
-          const wsDir = await resolveOpenclawWorkspaceDir();
+          const { removeOpenClawHooks, removeOpenClawHookEntry } = await import('./openclaw-hooks.js');
+          const wsDir = await openclawWorkspaceDir();
           if (wsDir) await removeOpenClawHooks(path.join(wsDir, 'hooks'));
           await removeOpenClawHookEntry();
         } else {
           const { injectOpenClawHooks } = await import('./openclaw-hooks.js');
-          await injectOpenClawHooks(undefined, tool);
+          await injectOpenClawHooks(tool);
         }
       } catch (e) {
         log.warn(`Failed to reconcile OpenClaw hooks for ${tool}: ${(e as Error).message}`);
@@ -3258,6 +3281,13 @@ export async function reconcileHooksToAllTools(
     if (tool === 'opencode') {
       if (opts.settingsOnly) continue;
       try {
+        if (!opts.builtinsOnly) {
+          await recordAppliedTeamHooks('opencode', defs.filter((d) => !opts.heldTeamHookIds?.includes(d.key)), {
+            scope: opts.scope ?? (opts.teamHookProjectRoot ? 'project' : 'user'),
+            projectRoot: opts.teamHookBridgeRoot ?? opts.teamHookProjectRoot,
+            removeAll: opts.removeAll,
+          });
+        }
         await reconcileOpencodePlugin(baseDir, opts.removeAll, opts.installedBaseDir);
       } catch (e) {
         log.warn(`Failed to reconcile OpenCode hooks: ${(e as Error).message}`);
@@ -3270,6 +3300,13 @@ export async function reconcileHooksToAllTools(
     if (tool === 'omp') {
       if (opts.settingsOnly) continue;
       try {
+        if (!opts.builtinsOnly) {
+          await recordAppliedTeamHooks('omp', defs.filter((d) => !opts.heldTeamHookIds?.includes(d.key)), {
+            scope: opts.scope ?? (opts.teamHookProjectRoot ? 'project' : 'user'),
+            projectRoot: opts.teamHookBridgeRoot ?? opts.teamHookProjectRoot,
+            removeAll: opts.removeAll,
+          });
+        }
         await reconcileOmpExtension(opts.removeAll);
       } catch (e) {
         log.warn(`Failed to reconcile OMP hooks: ${(e as Error).message}`);
@@ -3390,6 +3427,7 @@ export async function reconcileHooksToAllTools(
             teamHookHistory: opts.teamHookHistory,
             codexTrust: opts.codexTrust,
             keepRecords: opts.keepRecordsFor?.has(tool),
+            codebuddyDualRunner: opts.codebuddyDualRunner,
           });
         }
       }
@@ -3997,12 +4035,19 @@ export async function reconcileTeamHooksForConfig(
     teamHookProjectRoot: localConfig.scope === 'project' && !isSelfMode(localConfig)
       ? localConfig.projectRoot
       : undefined,
+    // Self mode has no partition projectRoot, but its project install's team
+    // repo is the business repo: OpenCode/OMP need a project key to record what
+    // pull applied. This is only the bridge record, never a settings gate.
+    teamHookBridgeRoot: localConfig.scope === 'project'
+      ? (isSelfMode(localConfig) ? getBusinessRoot(localConfig) : localConfig.projectRoot)
+      : undefined,
     ...(localConfig.children ? { teamHookChildRoots: localConfig.children.roots } : {}),
     ...(heldTeamHookIds ? { heldTeamHookIds } : {}),
     installedBaseDir: localConfig.scope === 'project' ? (localConfig.projectRoot ?? baseDir) : undefined,
     scope: localConfig.scope,
     toolRoots: localConfig.toolRoots,
     builtinsOnly,
+    codebuddyDualRunner: process.platform === 'win32',
     mainCheckout,
     teamHookHistory: history,
     unwritten,
@@ -4029,12 +4074,11 @@ export async function reconcileTeamHooksForConfig(
     && (explicitlySelectedAgents?.includes(COPILOT_TOOL_ID) ?? false);
   const copilotEnabled = !copilotExcluded && (
     copilotSelected
-    || (explicitlySelectedAgents === undefined && await pathExists(getCopilotHome()))
+    || (explicitlySelectedAgents === undefined && await pathExists(toolHome(COPILOT_TOOL_ID)))
   );
-  const copilotConfig = { ...localConfig, scope: hookScope };
-  const copilotPaths = hookToolPaths[COPILOT_TOOL_ID];
-  if (copilotEnabled && copilotPaths?.hooks) {
-    const copilotHooksPath = path.join(resolveToolBaseDir(COPILOT_TOOL_ID, copilotConfig), copilotPaths.hooks);
+  const copilotHooks = await locate(COPILOT_TOOL_ID, 'hooks', installOf(teamConfig, localConfig));
+  const copilotHooksPath = hookToolPaths[COPILOT_TOOL_ID]?.hooks === undefined ? undefined : ownOf(copilotHooks)?.path;
+  if (copilotEnabled && copilotHooksPath !== undefined) {
     const splitCopilotHooks = localConfig.scope === 'project' && hookScope === 'user';
     const copilotManifestPath = splitCopilotHooks ? undefined : getManagedHooksPath(localConfig);
     // The user file is shared by every project; dispatch applies each project's `builtin.disabled`.
@@ -4042,7 +4086,7 @@ export async function reconcileTeamHooksForConfig(
     const copilotInstalled = await builtinsInstalled(
       builtinsOnly, copilotHooksPath, COPILOT_TOOL_ID, copilotManifestPath ?? manifestPath, copilotBuiltin);
     if (copilotInstalled && hookScope === 'user') await markCopilotGlobalBuiltins(copilotHooksPath);
-    if (!copilotInstalled && (copilotSelected || await pathExists(getCopilotHome()))) {
+    if (!copilotInstalled && (copilotSelected || await pathExists(toolHome(COPILOT_TOOL_ID)))) {
       await reconcileHooks(copilotHooksPath, COPILOT_TOOL_ID, splitCopilotHooks ? [] : teamDefs, {
         manifestPath: builtinsOnly ? undefined : copilotManifestPath,
         removeAll: opts.removeAll,
@@ -4053,9 +4097,8 @@ export async function reconcileTeamHooksForConfig(
       });
     }
     if (splitCopilotHooks && !builtinsOnly) {
-      const projectHooks = scopedToolPaths(teamConfig, localConfig)[COPILOT_TOOL_ID]?.hooks;
-      if (projectHooks) {
-        const projectFile = path.join(resolveToolBaseDir(COPILOT_TOOL_ID, localConfig), projectHooks);
+      const projectFile = workspaceHooksOf(copilotHooks)?.path;
+      if (projectFile !== undefined) {
         if (await pathExists(projectFile) || teamDefsForTool(teamDefs, COPILOT_TOOL_ID).length > 0) {
           await reconcileHooks(projectFile, COPILOT_TOOL_ID, teamDefs, {
             manifestPath: getManagedHooksPath(localConfig),
@@ -4127,10 +4170,11 @@ async function projectHookFiles(
   if (selfLocal && ((await readManifest(selfManifest)).claude?.length ?? 0) > 0) {
     files.push({ file: selfLocal, tool: 'claude', manifestPath: selfManifest });
   }
-  const copilotHooks = scopedToolPaths(teamConfig, localConfig)[COPILOT_TOOL_ID]?.hooks;
-  if (copilotHooks) {
+  const copilotHooks = await locate(COPILOT_TOOL_ID, 'hooks', installOf(teamConfig, localConfig));
+  const copilotFile = (workspaceHooksOf(copilotHooks) ?? ownOf(copilotHooks))?.path;
+  if (copilotFile !== undefined) {
     files.push({
-      file: path.join(resolveToolBaseDir(COPILOT_TOOL_ID, localConfig), copilotHooks),
+      file: copilotFile,
       tool: COPILOT_TOOL_ID,
       manifestPath: getManagedHooksPath(localConfig),
     });

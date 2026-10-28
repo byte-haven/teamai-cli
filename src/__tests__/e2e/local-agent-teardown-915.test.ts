@@ -14,7 +14,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { trackDetachedProcesses } from '../helpers/detached-processes.js';
+import { waitForDetachedChildren } from '../helpers/detached-processes.js';
 import { startMockServer, type MockCommand, type MockServerHandle } from '../helpers/mock-server.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -30,17 +30,15 @@ const GIT_ENV = {
 interface Run { code: number | null; output: string }
 
 let sandbox: string;
-let detached: ReturnType<typeof trackDetachedProcesses>;
 let server: MockServerHandle;
 
 beforeAll(async () => {
   sandbox = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'teamai-local-agent-teardown-915-')));
-  detached = trackDetachedProcesses(sandbox);
   server = await startMockServer({ apiKey: API_KEY });
 });
 
 afterAll(async () => {
-  await detached?.waitForExit();
+  await waitForDetachedChildren();
   await server?.close();
   if (sandbox) fs.rmSync(sandbox, { recursive: true, force: true });
 });
@@ -52,7 +50,6 @@ function machine(name: string) {
   const env: NodeJS.ProcessEnv = {
     ...process.env, ...GIT_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: path.join(home, '.config'),
     GIT_CONFIG_NOSYSTEM: '1', SHELL: '/bin/bash', FORCE_COLOR: '0',
-    NODE_OPTIONS: [process.env.NODE_OPTIONS, detached.nodeOptions].filter(Boolean).join(' '),
   };
   delete env.CLAUDE_CONFIG_DIR;
   delete env.TEAMAI_API_TOKEN;
@@ -102,7 +99,7 @@ function machine(name: string) {
       server.seedCommands(commands);
       const run = await cli(['hook-dispatch', 'session-start', '--tool', tool], cwd,
         JSON.stringify({ cwd, session_id: `s-${path.basename(cwd)}-${tool}`, hook_event_name: 'SessionStart', source: 'startup' }));
-      await detached.waitForExit();
+      await waitForDetachedChildren();
       expect(run.code, run.output).toBe(0);
     },
   };
@@ -298,7 +295,10 @@ describe.skipIf(process.platform === 'win32')('removing the HTTP local agent rem
     const app = await m.project('app');
     await m.sessionStart(app, 'claude', [installRule('home-rule', app), installSkill('home-skill', app)]);
     expect(block(app)).toEqual(['/.claude/rules/home-rule.md', '/.claude/skills/home-skill/SKILL.md']);
-    expect(block(app, 'delivered')).toEqual(['/.claude/skills/teamai/SKILL.md', '/.workbuddy/skills/teamai/SKILL.md']);
+    expect(block(app, 'delivered')).toEqual([
+      '/.claude/skills/teamai/SKILL.md', '/.claude/skills/workflow-session-close/SKILL.md',
+      '/.workbuddy/skills/teamai/SKILL.md', '/.workbuddy/skills/workflow-session-close/SKILL.md',
+    ]);
     // The member removed WorkBuddy's copy of the CLI's skill.
     fs.rmSync(path.join(app, '.workbuddy', 'skills'), { recursive: true });
     const exclude = path.join(app, '.git', 'info', 'exclude');
@@ -312,9 +312,11 @@ describe.skipIf(process.platform === 'win32')('removing the HTTP local agent rem
     expect(fs.readdirSync(path.join(m.home, '.teamai')).sort(), out.output).toEqual(['env-loader.sh', 'env-scopes', 'projects']);
     expect(block(app), out.output).toBeNull();
     expect(fs.existsSync(path.join(app, '.claude', 'rules', 'home-rule.md'))).toBe(false);
-    // This uninstall leaves the CLI's skill in the project: its line stays, named.
-    expect(block(app, 'delivered'), out.output).toEqual(['/.claude/skills/teamai/SKILL.md']);
-    expect(out.output).toContain(`Kept /.claude/skills/teamai/SKILL.md in ${exclude}, so git still ignores ${path.join(app, '.claude', 'skills', 'teamai', 'SKILL.md')}`);
+    // This uninstall leaves the CLI's skill and pull's generated workflow skill in the project: their lines stay, named.
+    expect(block(app, 'delivered'), out.output).toEqual(['/.claude/skills/teamai/SKILL.md', '/.claude/skills/workflow-session-close/SKILL.md']);
+    const skillFile = (name: string): string => path.join(app, '.claude', 'skills', name, 'SKILL.md');
+    expect(out.output).toContain(`Kept /.claude/skills/teamai/SKILL.md, /.claude/skills/workflow-session-close/SKILL.md in ${exclude}, `
+      + `so git still ignores ${skillFile('teamai')}, ${skillFile('workflow-session-close')}`);
     expect(m.git(['status', '--porcelain', '-uall'], app).out, out.output).toBe('');
   }, 180_000);
 });

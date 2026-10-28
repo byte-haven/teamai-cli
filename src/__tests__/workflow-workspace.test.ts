@@ -1784,7 +1784,8 @@ steps:
     expect(done, JSON.stringify(done)).toMatchObject({ data: { done: { outcome: 'failed' } } });
     const run = await readRun(config, runId);
     const join = typeof run === 'object' ? run.steps.find((step) => step.id === 'join') : undefined;
-    expect(join && 'failure' in join ? join.failure : undefined).toMatchObject({ code: 'merge_conflict' });
+    expect(join && 'failure' in join ? join.failure : undefined, JSON.stringify(typeof run === 'object' ? run.steps : null))
+      .toMatchObject({ code: 'merge_conflict' });
   });
 
   it('keeps a prompt resolution of an agent conflict', async () => {
@@ -2249,7 +2250,8 @@ steps:
     expect(done, JSON.stringify(done)).toMatchObject({ data: { done: { outcome: 'failed' } } });
     const run = await readRun(config, runId);
     const join = typeof run === 'object' ? run.steps.find((step) => step.id === 'join') : undefined;
-    expect(join && 'failure' in join ? join.failure : undefined).toMatchObject({ code: 'merge_conflict' });
+    expect(join && 'failure' in join ? join.failure : undefined, JSON.stringify(typeof run === 'object' ? run.steps : null))
+      .toMatchObject({ code: 'merge_conflict' });
     expect(git(['show', `${branchName(runId, 'join', 1)}:AGENTS.md`], workspace)).not.toContain('<<<<<<<');
   });
 
@@ -2493,7 +2495,8 @@ steps:
     expect(done, JSON.stringify(done)).toMatchObject({ data: { done: { outcome: 'failed' } } });
     const run = await readRun(config, runId);
     const join = typeof run === 'object' ? run.steps.find((step) => step.id === 'join') : undefined;
-    expect(join && 'failure' in join ? join.failure : undefined).toMatchObject({ code: 'merge_conflict' });
+    expect(join && 'failure' in join ? join.failure : undefined, JSON.stringify(typeof run === 'object' ? run.steps : null))
+      .toMatchObject({ code: 'merge_conflict' });
     expect(git(['rev-list', '--parents', '-n', '1', branchName(runId, 'join', 1)], workspace).trim().split(' ')).toHaveLength(2);
   });
 
@@ -3818,7 +3821,7 @@ steps:
     ['diff.ignoreSubmodules=all', ['config', 'diff.ignoreSubmodules', 'all']],
   ])('sees what a step changed in a submodule whatever git is told to ignore: %s', async (_name, setting) => {
     const init = "cp.execFileSync('git',['-c','protocol.file.allow=always','submodule','update','-q','--init'])";
-    const commit = "fs.writeFileSync('vendor/inside.txt','step'); cp.execFileSync('git',['-c','user.name=Test','-c','user.email=test@example.com','commit','-qam','step'],{cwd:'vendor'})";
+    const commitScript = "fs.writeFileSync('vendor/inside.txt','step'); cp.execFileSync('git',['-c','user.name=Test','-c','user.email=test@example.com','commit','-qam','step'],{cwd:'vendor'})";
     const run = (script: string): string => `node -e "const cp=require('child_process'),fs=require('fs'); ${script}"`;
     const { config, workspace, runId } = await fixture(`schemaVersion: v1alpha1
 name: build
@@ -3836,7 +3839,7 @@ steps:
           command: ${run(init)}
         - id: read
           needs: [init]
-          command: ${run(commit)}
+          command: ${run(commitScript)}
   - id: edits
     needs: []
     workspace: new
@@ -3851,7 +3854,7 @@ steps:
   - id: writes
     needs: []
     workspace: new
-    command: ${run(`${init}; ${commit}`)}
+    command: ${run(`${init}; ${commitScript}`)}
 `);
     const recorded = addSubmodule(workspace);
     git(setting, workspace);
