@@ -178,9 +178,12 @@ export function gitBlockTimeoutMs(): number {
  * instead of hanging on a prompt that can never be answered.
  */
 export function createGit(basePath?: string, abort?: AbortSignal): SimpleGit {
+  // Role filtering happens after checkout: an inactive skill's long path can
+  // otherwise block the whole pull. Keep this override in the Git process.
+  const config = process.platform === 'win32' ? ['core.longpaths=true'] : [];
   const git = basePath
-    ? simpleGit({ baseDir: basePath, binary: gitBinary(), abort })
-    : simpleGit({ binary: gitBinary(), abort });
+    ? simpleGit({ baseDir: basePath, binary: gitBinary(), abort, config })
+    : simpleGit({ binary: gitBinary(), abort, config });
   return git.outputHandler(markOutputSeen);
 }
 
@@ -205,7 +208,10 @@ export function createGitWithBlockTimeout(basePath?: string): SimpleGit {
   // connection, and the CLI with it, until the server dropped it. curl's own
   // stall limit ends the helper, a second after the kill so the kill still
   // decides how the command fails.
-  const config = ['http.lowSpeedLimit=1', `http.lowSpeedTime=${Math.ceil(block / 1000) + 1}`];
+  const config = [
+    ...(process.platform === 'win32' ? ['core.longpaths=true'] : []),
+    'http.lowSpeedLimit=1', `http.lowSpeedTime=${Math.ceil(block / 1000) + 1}`,
+  ];
   const git = basePath
     ? simpleGit({ baseDir: basePath, binary: gitBinary(), timeout: { block }, config })
     : simpleGit({ binary: gitBinary(), timeout: { block }, config });
@@ -449,8 +455,9 @@ export async function hasCommits(localPath: string): Promise<boolean> {
 }
 
 /**
- * Stage the given pathspecs and commit them on the current branch of the repo at
- * localPath. Best-effort helper for single-repo init: it seeds the business repo
+ * Stage and commit the given literal paths instead of the user's entire index.
+ * Git hooks still run and may change the commit contents.
+ * Best-effort helper for single-repo init: it seeds the business repo
  * with a base commit carrying the committed .teamai/ knowledge skeleton so later
  * knowledge PRs (which branch off HEAD) have something to branch from.
  *
@@ -469,19 +476,23 @@ export async function commitPaths(
   // explicitly-gitignored path (it errors "Use -f if you really want to add
   // them"). Callers should not pass ignored paths, but a stray one must not
   // abort the whole commit. `--` guards against paths that look like options.
-  let added = 0;
+  const added: string[] = [];
   for (const f of existing) {
     try {
-      await git.add(['--', f]);
-      added++;
+      await git.raw(['--literal-pathspecs', 'add', '--', f]);
+      added.push(f);
     } catch {
       // ignored/unaddable path — skip it
     }
   }
-  if (added === 0) return false;
-  const status = await git.status();
-  if (status.staged.length === 0) return false;
-  await git.commit(message);
+  if (added.length === 0) return false;
+  const staged = (await git.raw([
+    '--literal-pathspecs', 'diff', '--cached', '--name-only', '--no-renames', '-z', '--', ...added,
+  ])).split('\0').filter(Boolean);
+  if (staged.length === 0) return false;
+  // A path-limited commit leaves the rest of the user's index intact, including
+  // partially staged files. Use literal, NUL-delimited names from the index.
+  await git.raw(['--literal-pathspecs', 'commit', '--only', '-m', message, '--', ...staged]);
   return true;
 }
 
@@ -635,13 +646,18 @@ export async function getDefaultBranch(localPath: string): Promise<string> {
  *
  * `opts.initPush` selects the spawn-level block timeout factory used by init
  * (see {@link createGitWithBlockTimeout}); other callers get the plain factory.
+ *
+ * Only `files` are committed: anything else already staged stays staged. Commits
+ * an earlier push left behind are pushed even when `files` hold nothing new.
+ *
+ * @returns false when there was nothing to push
  */
 export async function pushRepoDirectly(
   localPath: string,
   message: string,
   files: string[],
   opts: { initPush?: boolean } = {},
-): Promise<void> {
+): Promise<boolean> {
   const git = opts.initPush ? createGitWithBlockTimeout(localPath) : createGit(localPath);
   await assertAttachedTeamRepo(git, localPath);
   const existingFiles = [];
@@ -651,18 +667,30 @@ export async function pushRepoDirectly(
   }
   if (existingFiles.length === 0) {
     log.debug('No files to add');
-    return;
+    return false;
   }
   await git.add(existingFiles);
-  const status = await git.status();
-  if (status.staged.length === 0) {
+  const staged = (await git.raw(['diff', '--cached', '--name-only', '--', ...existingFiles])).trim();
+  if (staged) {
+    await git.commit(message, existingFiles);
+  } else if (!(await hasUnpushedCommits(git))) {
     log.debug('Nothing to commit');
-    return;
+    return false;
   }
-  await git.commit(message);
   // Use --set-upstream for first push on repos initialized from empty remotes
   const branch = (await git.revparse(['--abbrev-ref', 'HEAD'])).trim();
   await git.push(['-u', 'origin', branch]);
+  return true;
+}
+
+/** Whether HEAD has commits its `origin` branch lacks; false before a first commit or push. */
+async function hasUnpushedCommits(git: SimpleGit): Promise<boolean> {
+  try {
+    const branch = (await git.revparse(['--abbrev-ref', 'HEAD'])).trim();
+    return (await git.raw(['rev-list', '--count', `origin/${branch}..HEAD`])).trim() !== '0';
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -701,16 +729,27 @@ export async function pushLearningToOrigin(
 }
 
 /**
- * Best-effort push all changes in a team repo clone.
- * Logs other push failures; refuses detached team clones.
+ * Push the changes under `files` (all of them by default) in a team repo clone.
+ * Refuses detached team clones. Throws when the push fails (a moved `main`, a protected
+ * branch, a hook rejection), so a caller never reports a publish that did not happen.
+ * @returns false when there was nothing to commit
  * @deprecated Use autoPushViaMR instead for import flows.
  */
-export async function autoPushTeamRepo(repoPath: string, message: string): Promise<void> {
+export async function autoPushTeamRepo(repoPath: string, message: string, files: string[] = ['.']): Promise<boolean> {
   try {
-    await pushRepoDirectly(repoPath, message, ['.']);
+    return await pushRepoDirectly(repoPath, message, files);
   } catch (err) {
     DetachedTeamRepoError.rethrow(err);
-    log.warn(`[git] autoPush failed (non-blocking): ${(err as Error).message}`);
+    const lines = (err as Error).message.split('\n').map(line => line.trim()).filter(Boolean);
+    // Keep the lines that say why git refused: the `! [rejected]` ref line (fetch first,
+    // pre-receive hook declined, protected branch), the hook's `remote:` output and the generic
+    // error:/fatal: line. git prints the remote URL first, which is not a cause.
+    const reasonLines = lines.filter(line => /^(error|fatal|remote):/.test(line) || /^!\s/.test(line) || /\[(remote )?rejected\]/.test(line));
+    const reason = (reasonLines.length > 0 ? reasonLines : lines.slice(0, 1)).join('\n') || 'unknown error';
+    // Only a stale clone is fixed by pulling; a protected branch or a hook rejection is not.
+    const stale = /\(fetch first\)|\(non-fast-forward\)/.test((err as Error).message);
+    const advice = stale ? '\nRun `teamai pull`, then rerun this command.' : '';
+    throw new Error(`Push to the team repo failed: ${reason}${advice}`, { cause: err });
   }
 }
 
