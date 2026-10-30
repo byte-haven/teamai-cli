@@ -4395,6 +4395,14 @@ describe('spliceCodexBlock', () => {
     expect(out).toContain('[projects."/y"]');
   });
 
+  it('deletes only the server block, preserving blank lines in other TOML values', () => {
+    const before = 'developer_instructions = """first\n\n\nlast"""\n\n';
+    const after = '[projects."/y"]\ntrust_level = "trusted"\n';
+    const src = `${before}[mcp_servers.a]\ncommand = "x"\n\n${after}`;
+
+    expect(spliceCodexBlock(src, 'a', null)).toBe(before + after);
+  });
+
   // Regression: the end-of-input branch was originally written as \z, which JS
   // reads as a literal "z", so a trailing block could never be matched.
   it('deletes a block sitting at end-of-file', () => {
@@ -4439,5 +4447,17 @@ describe('spliceCodexBlock', () => {
   it('lists existing server names', () => {
     const src = '[mcp_servers.a]\n\n[mcp_servers.b]\n\n[mcp_servers.b.env]\nX = "1"\n';
     expect(codexServerNames(src).sort()).toEqual(['a', 'b']);
+  });
+
+  it.each([
+    ['a comment after the header', '[mcp_servers.a] # mine'],
+    ['spaces inside the brackets', '[ mcp_servers.a ]'],
+    ['a quoted name', '[mcp_servers."a"]'],
+  ])('finds and replaces a header written with %s', (_label, header) => {
+    const src = `model = "gpt-5"\n\n${header}\ncommand = "old"\n`;
+    expect(codexServerNames(src)).toEqual(['a']);
+    const out = spliceCodexBlock(src, 'a', '[mcp_servers.a]\ncommand = "new"\n');
+    expect(out).not.toContain('command = "old"');
+    expect(out.match(/mcp_servers/g)).toHaveLength(1);
   });
 });

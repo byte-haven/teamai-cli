@@ -290,12 +290,11 @@ export function getCodebuddyTeamHookDispatchCommand(
 
 /**
  * The `commandWindows` of a team-hook dispatcher entry: the bare dispatch,
- * without the POSIX form's bash wrapper. Codex runs hook commands through
- * `%COMSPEC% /C` on Windows — cmd.exe, not PowerShell (#1215) — which cannot
- * resolve `bash`, so the wrapper has to go. Nothing else is added: cmd /C
- * propagates the child's exit code and stderr natively, so the dispatcher's
- * block contract (exit 2 blocks the run, stderr reaches the user) passes
- * through the same way the bash form passes it on POSIX (#1209).
+ * without the POSIX form's bash wrapper. Unlike the built-in fail-open command,
+ * this form contains no shell metacharacters, so it is safe for both Codex's
+ * cmd.exe fallback and an explicitly configured PowerShell shell. Keeping it
+ * bare also preserves the dispatcher's block contract: exit 2 and stderr must
+ * reach the host instead of being swallowed (#1209, #1215).
  */
 export function getTeamHookDispatchCommandWindows(event: string, tool: string): string {
   return `teamai hook-dispatch ${event} --tool ${tool} --team-hooks`;
@@ -441,7 +440,7 @@ const WRAPPER_TOOLS = SHELL_DEPENDENT_TOOLS;
 export function builtinHookDefs(tool: string): HookDef[] {
   // ZCode renders per-event timeouts from the ZCODE_TIMEOUT_MS table in its own
   // writer (toZcodeEntry), so def.timeout stays unset for it.
-  const withTimeout = tool === 'cursor' || tool === 'copilot' || tool === 'workbuddy' || tool === 'codebuddy' || isCodexTool(tool);
+  const withTimeout = tool === 'cursor' || tool === 'copilot' || tool === 'workbuddy' || tool === 'codebuddy' || tool === 'joycode' || isCodexTool(tool);
   const buildCommand = tool === 'zcode'
     ? getRawDispatchCommand
     : toolUsesPwshShell(tool)
@@ -479,7 +478,7 @@ export function builtinHookDefs(tool: string): HookDef[] {
  * cover a narrower slice, and spawn the dispatcher directly — so the shell
  * wrapper the settings tools carry would misreport what is on disk.
  *
- * A tool in neither place is not listed: JoyCode has no hook surface at all.
+ * A tool in neither place is not listed: it has no hook surface teamai writes.
  */
 const ADAPTER_BUILTIN_HOOKS: Record<string, { keys: string[]; suffix?: string }> = {
   kiro: { keys: ['Hook dispatch session-start'] },
