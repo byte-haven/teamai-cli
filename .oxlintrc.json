@@ -16,6 +16,10 @@
     ],
     "typescript/no-floating-promises": "warn",
     "typescript/no-misused-promises": "warn",
+    // Prefer includes() when checking for a collection member.
+    "unicorn/prefer-includes": "warn",
+    // Prefer a predicate search when only the existence of a match matters.
+    "unicorn/prefer-array-some": "warn",
     "typescript/no-base-to-string": "off",
     "typescript/no-duplicate-type-constituents": "off",
     "typescript/no-implied-eval": "off",
@@ -27,8 +31,8 @@
     "typescript/unbound-method": "off",
     // Enabling the suspicious/perf categories below also reaches the
     // type-aware typescript/* rules in those categories. Type-aware linting
-    // beyond no-floating-promises/no-misused-promises is #863's separate,
-    // not-yet-merged scope, not this PR's — keep it off here.
+    // beyond no-floating-promises/no-misused-promises remains a separate
+    // follow-up under #836; #863 already enabled the two promise rules.
     "typescript/no-unsafe-type-assertion": "off",
     "typescript/no-unnecessary-type-assertion": "off",
     "typescript/no-unnecessary-type-conversion": "off",
@@ -44,6 +48,9 @@
     // All prod sort sites sort a local array built in the same function;
     // none mutates a caller's array, so the in-place warning doesn't apply.
     "unicorn/no-array-sort": "off",
+    // Unlike sorting, reversal is required to stay non-mutating so future
+    // callers cannot observe an incidental in-place change to a local copy.
+    "unicorn/no-array-reverse": "warn",
     // Moves closures to outer scope; a style preference, not a bug class.
     "unicorn/consistent-function-scoping": "off",
     // Conflicts with this repo's own `_` convention (`_setLogFilePath`,
@@ -52,7 +59,18 @@
     // Micro-optimization, not worth the churn.
     "oxc/no-map-spread": "off",
     // Pull deletes a delivered copy and its record entry together (#1577).
-    "teamai/remove-delivered": "error"
+    "teamai/remove-delivered": "error",
+    // getUserHome owns the HOME / USERPROFILE fallback that keeps Windows paths safe.
+    "teamai/home-env": "error",
+    "teamai/learnings-root": "error",
+    "teamai/configured-tool-paths": "error",
+    "teamai/config-load-options": "error",
+    "teamai/launch-env": "error",
+    "teamai/workflow-boundaries": "error",
+    "teamai/no-provider-merge": "error",
+    "teamai/windows-tests": "error",
+    "teamai/rules-locate": "error",
+    "teamai/workflow-failure-codes": "error"
   },
   "overrides": [
     {

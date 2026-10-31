@@ -56,7 +56,7 @@ vi.mock('../utils/fs.js', async (importOriginal) => {
 });
 
 import { _setExcludeLockRetryMs } from '../git-exclude.js';
-import { reconcileMcpForConfig, releaseCleanMcpGitExcludes, resolveMcpTargets, spliceCodexBlock, codexServerNames, writeCodexAtomic } from '../mcp-reconcile.js';
+import { reconcileMcpForConfig, releaseCleanMcpGitExcludes, resolveMcpTargets, spliceCodexBlock, codexBlockIn, codexServerNames, writeCodexAtomic } from '../mcp-reconcile.js';
 import { acquireLock, releaseLock } from '../update.js';
 import { log } from '../utils/logger.js';
 import { resetWarnOnce } from '../utils/warn-once.js';
@@ -4363,6 +4363,17 @@ servers:
 });
 
 describe('spliceCodexBlock', () => {
+  it('replaces the first MCP block in a BOM-prefixed config without adding a duplicate', () => {
+    const src = '\uFEFF[mcp_servers.a]\ncommand = "old"\n';
+
+    const out = spliceCodexBlock(src, 'a', '[mcp_servers.a]\ncommand = "new"\n');
+
+    expect(out.startsWith('\uFEFF')).toBe(true);
+    expect(out).toContain('command = "new"');
+    expect(out).not.toContain('command = "old"');
+    expect([...out.matchAll(/\[mcp_servers\.a\]/g)]).toHaveLength(1);
+  });
+
   it('replaces a block and its nested env sub-table, leaving neighbours intact', () => {
     const src = [
       '# header comment',
@@ -4401,6 +4412,42 @@ describe('spliceCodexBlock', () => {
     const src = `${before}[mcp_servers.a]\ncommand = "x"\n\n${after}`;
 
     expect(spliceCodexBlock(src, 'a', null)).toBe(before + after);
+  });
+
+  it('keeps a member comment that follows the block when deleting it', () => {
+    const src = '[mcp_servers.a]\ncommand = "x"\n\n# note: keep this\n[projects."/y"]\ntrust_level = "trusted"\n';
+    const out = spliceCodexBlock(src, 'a', null);
+    expect(out).not.toContain('mcp_servers.a');
+    expect(out).toContain('# note: keep this');
+    expect(out).toContain('[projects."/y"]');
+  });
+
+  it('keeps a member comment that follows the block when replacing it', () => {
+    const src =
+      '[mcp_servers.a]\ncommand = "old"\n\n# note: keep this\n[projects."/y"]\ntrust_level = "trusted"\n';
+    const out = spliceCodexBlock(src, 'a', '[mcp_servers.a]\ncommand = "new"\n');
+    expect(out).toContain('command = "new"');
+    expect(out).not.toContain('command = "old"');
+    expect(out).toContain('# note: keep this');
+    expect(out).toContain('[projects."/y"]');
+    expect(spliceCodexBlock(out, 'a', '[mcp_servers.a]\ncommand = "new"\n')).toBe(out);
+  });
+
+  it('drops CRLF blank lines when deleting a block before a member comment', () => {
+    const src =
+      '[mcp_servers.a]\r\ncommand = "x"\r\n\r\n# note: keep this\r\n[projects."/y"]\r\ntrust_level = "trusted"\r\n';
+    expect(spliceCodexBlock(src, 'a', null)).toBe(
+      '# note: keep this\r\n[projects."/y"]\r\ntrust_level = "trusted"\r\n',
+    );
+  });
+
+  it('removes a comment between the block own keys with the block', () => {
+    const src =
+      '[mcp_servers.a]\ncommand = "x"\n# why this command\nargs = ["--flag"]\n\n[projects."/y"]\ntrust_level = "trusted"\n';
+    const out = spliceCodexBlock(src, 'a', null);
+    expect(out).not.toContain('mcp_servers.a');
+    expect(out).not.toContain('why this command');
+    expect(out).toContain('[projects."/y"]');
   });
 
   // Regression: the end-of-input branch was originally written as \z, which JS
@@ -4447,6 +4494,38 @@ describe('spliceCodexBlock', () => {
   it('lists existing server names', () => {
     const src = '[mcp_servers.a]\n\n[mcp_servers.b]\n\n[mcp_servers.b.env]\nX = "1"\n';
     expect(codexServerNames(src).sort()).toEqual(['a', 'b']);
+  });
+
+  it.each(['  ', '\t', ' \t'])('finds and replaces a server with leading whitespace %j', (indent) => {
+    const src = `${indent}[mcp_servers.a]\ncommand = "old"\n${indent}[mcp_servers.a.env]\nOLD = "1"\n`;
+    const block = '[mcp_servers.a]\ncommand = "new"\n';
+    expect(codexServerNames(src)).toEqual(['a']);
+    const out = spliceCodexBlock(src, 'a', block);
+    expect(out).toBe(`${block}\n`);
+    expect(spliceCodexBlock(out, 'a', block)).toBe(out);
+  });
+
+  it.each(['  ', '\t'])('preserves a following table with leading whitespace %j', (indent) => {
+    const after = `${indent}[projects."/work"]\r\ntrust_level = "trusted"\r\n`;
+    const src = `[mcp_servers.a]\r\ncommand = "old"\r\n\r\n${after}`;
+    expect(spliceCodexBlock(src, 'a', null)).toBe(after);
+    expect(spliceCodexBlock(src, 'a', '[mcp_servers.a]\ncommand = "new"\n')).toContain(after);
+  });
+
+  it('does not treat an indented example in multiline instructions as a server', () => {
+    const instructions = 'developer_instructions = """\nExample:\n  [mcp_servers.a]\n  command = "example"\n"""\n\n';
+    const src = `${instructions}[mcp_servers.a]\ncommand = "old"\n`;
+    const block = '[mcp_servers.a]\ncommand = "new"\n';
+    expect(spliceCodexBlock(src, 'a', block)).toBe(`${instructions}${block}\n`);
+    expect(spliceCodexBlock(instructions, 'a', block)).toBe(`${instructions}${block}\n`);
+    expect(codexServerNames(instructions)).toEqual([]);
+  });
+
+  it('does not end a server at an indented example inside its multiline value', () => {
+    const block = '[mcp_servers.a]\ncommand = """\nexample\n  [projects.example]\n"""\n';
+    const src = `${block}\n[projects.real]\nvalue = 1\n`;
+    expect(codexBlockIn(src, 'a')).toBe(block);
+    expect(spliceCodexBlock(src, 'a', null)).toBe('[projects.real]\nvalue = 1\n');
   });
 
   it.each([
