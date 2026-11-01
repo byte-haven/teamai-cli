@@ -885,11 +885,11 @@ export const MemberSettingsSchema = z.object({
   codexTrustEnabled: z.boolean().optional(),
   updatePolicy: z.enum(['auto', 'prompt', 'skip']).optional(),
   /**
-   * Per-machine map from a gateway/proxy model alias to a known Claude model
-   * name, so cost/cache estimation works when the transcript records an opaque
-   * alias (e.g. `gateway-model-42`) instead of `claude-opus-...`. The value must
-   * contain a token the price table matches (opus / sonnet / haiku / fable /
-   * mythos + version). Unset means "match the raw model name only".
+   * Per-machine map from a gateway/proxy model alias to a model the price
+   * catalog (`src/token-usage/model-prices.json`) lists, so the dashboard can
+   * price requests whose transcript records an opaque alias (e.g.
+   * `gateway-model-42`) instead of `claude-opus-5-5`. Unset means "match the
+   * raw model name only".
    */
   modelAliases: z.record(z.string(), z.string()).optional(),
   /**
@@ -2517,10 +2517,19 @@ export interface SearchIndexEntry {
   confidence?: number;
   /** Snippet from codebase graph recall (depth-dependent content preview). */
   snippet?: string;
+  /**
+   * The asset's path in the team tree (e.g. `rules/payments.md`,
+   * `learnings/<id>`, `skills/<namespace>/<skill>`), set at index build time.
+   * Relations resolve against this, never against the absolute `path`, which
+   * differs per member and per checkout (#1552).
+   */
+  treePath?: string;
+  /** Outgoing asset relations declared in `related:` frontmatter or derived from local links (#1552). */
+  related?: import('./asset-relations.js').StoredRelation[];
 }
 
 /** Schema version of the on-disk search-index.json (bump on breaking change). */
-export const SEARCH_INDEX_VERSION = 7;
+export const SEARCH_INDEX_VERSION = 8;
 
 /** Per-file derivation only; votes and selection are recomputed on every build. */
 export interface SearchIndexFileCache {

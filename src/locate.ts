@@ -21,7 +21,7 @@ import {
   WORKBUDDY_NEW_GENERATION_ROOT, WORKBUDDY_TOOL_ID, WORKBUDDY_TOOL_ROOT,
   type HomePaths, type LocalConfig, type Scope, type TeamaiConfig, type ToolId,
 } from './types.js';
-import { defaultToolHome, homeRoot, movedToolHome, realHost, toolHome, type Host } from './tool-home.js';
+import { absoluteOn, defaultToolHome, homeRoot, movedToolHome, realHost, toolHome, type Host } from './tool-home.js';
 import { resolveOpenclawConfigPath, resolveOpenclawWorkspace, type OpenclawWorkspace } from './openclaw-home.js';
 import { hasWorkspaceChildren } from './workspace-children.js';
 
@@ -170,6 +170,9 @@ export type Retired<P extends Place> = {
 
 type Common<P extends Place> = { readonly retired: readonly Retired<P>[]; readonly gates: readonly Gate[] };
 
+/** A tool-owned sidecar kept in sync with the resource's rendered files. */
+export type SidecarFile = { readonly kind: 'file'; readonly path: string; readonly owned: true; readonly header: null };
+
 /**
  * teamai writes `own`: null when the tool has no place in the scope (no
  * configured path, no OpenClaw workspace). Present whether or not the gates
@@ -207,7 +210,7 @@ type LocationOf = {
     readonly retiredActivation?: EntryPlace | null;
   }) | RunTimeChannel<PlaceOf['rules']> | SilentChannel<PlaceOf['rules']>;
   readonly blocks: (FilesChannel<FilePlace> & Activated) | RunTimeChannel<FilePlace> | SilentChannel<FilePlace>;
-  readonly agents: FilesChannel<DirPlace> | SilentChannel<DirPlace>;
+  readonly agents: (FilesChannel<DirPlace> & { readonly sidecar: SidecarFile | null }) | SilentChannel<DirPlace>;
   readonly mcp: (FilesChannel<EntryPlace> & {
     /** Where teamai writes instead of `own` when OpenCode V2's plugin delivers; that choice needs a version probe `locate` does not run. */
     readonly alternate: EntryPlace | null;
@@ -838,6 +841,7 @@ async function locateAgents(tool: string, install: Install, host: Host): Promise
     own,
     reads: await readsOf(channel.reads, roots, host),
     readGates: await readGatesOf(channel.readGates, install, host),
+    sidecar: own === null || tool !== 'joycode' ? null : { kind: 'file', path: host.path.join(host.path.dirname(own.path), 'agent.json'), owned: true, header: null },
     retired: [],
     gates,
   };
@@ -1174,12 +1178,24 @@ export function sessionStoreDir(
   toolRoots: Readonly<Record<string, string>> | undefined,
   host: Host = realHost(),
 ): string {
+  if ((platform === 'pi' || platform === 'omp') && host.env.PI_CODING_AGENT_SESSION_DIR) {
+    return absoluteOn(host.env.PI_CODING_AGENT_SESSION_DIR, host);
+  }
   const { store } = SESSION_PLATFORM_FACTS[platform];
   const p = host.path;
   switch (store.in) {
     case 'tool-home': {
       const dir = recordedToolRootDir('root' in store ? store.root : store.home, toolRoots, host)
         ?? toolHome(store.home, { ...host, home: host.profileHome });
+      if (platform === 'pi') {
+        try {
+          const settings = JSON.parse(host.readTextNow(p.join(dir, 'settings.json')) ?? 'null') as unknown;
+          if (settings && typeof settings === 'object' && 'sessionDir' in settings
+            && typeof settings.sessionDir === 'string' && settings.sessionDir.trim()) return absoluteOn(settings.sessionDir, host);
+        } catch {
+          // Pi ignores an unreadable settings file here; use its ordinary session store too.
+        }
+      }
       return p.join(dir, store.dir);
     }
     case 'xdg-data':
