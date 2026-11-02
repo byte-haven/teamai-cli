@@ -1514,7 +1514,8 @@ async function membersFileInTheWay(target: string, sourcePath: string, repoDir: 
 
 /**
  * Earlier releases put source skills in the scope root's `.hermes/skills` and
- * `.openclaw/skills`, which neither tool reads (#993 bug 8). A recorded copy
+ * `.openclaw/skills` (#993 bug 8). OpenClaw never reads that folder; Hermes
+ * reads it only for a root listed in `skills.trusted_project_dirs`. A recorded copy
  * there is deleted when it is a copy of the source skill, else kept, named,
  * and left on record, so push still treats it as the source's.
  */
@@ -1524,6 +1525,7 @@ async function legacyCopyKeeper(
   const toolPaths = scopedToolPaths(teamConfig, localConfig);
   const install = installOf(teamConfig, localConfig);
   const legacyRoots: string[] = [];
+  // oxlint-disable-next-line teamai/tool-facts -- frozen: the tools whose skills releases before #993 put in the scope root
   for (const tool of ['hermes', 'openclaw']) {
     const configured = toolPaths[tool]?.skills;
     if (!configured) continue;

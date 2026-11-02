@@ -32,9 +32,17 @@ export interface CallLaunch {
   read(output: CallOutput): CallReading;
 }
 
+/**
+ * The tool's own mode for editing and running commands without asking, which a step with `permissions: unattended`
+ * runs in: its arguments, and what they were checked against. `'none'`: teamai knows no such mode, so it launches no
+ * such step on the tool.
+ */
+export type UnattendedLaunch = { readonly args: readonly string[]; readonly evidence: Evidence } | 'none';
+
 /** A workflow step: a session the adapter starts and resumes, in `local-tool-adapter.ts`. */
 export interface StepLaunch {
   readonly evidence: Evidence;
+  readonly unattended: UnattendedLaunch;
 }
 
 /** A confined judge for scorers, in `scorers/judge.ts`. */
@@ -213,10 +221,12 @@ function readPlainReply({ stdout }: CallOutput): CallReading {
 }
 
 /** How teamai launches each family of tools headless. A tool picks its adapter with the `launch` facet in `TOOLS`. */
+// oxlint-disable-next-line teamai/tool-facts -- keyed by launch adapter id, which this table defines; a tool picks one with TOOLS.launch
 export const LAUNCH_ADAPTERS = {
   claude: {
     call: { evidence: 'verified', prompt: 'stdin', args: () => ['-p', '--output-format', 'json'], read: readClaudeResult },
-    step: { evidence: 'verified' },
+    // Claude Code 2.1.312 ran a strict-sandbox benchmark trial in this mode (2026-10-30, `teamai benchmark run --sandbox`).
+    step: { evidence: 'verified', unattended: { args: ['--permission-mode', 'bypassPermissions'], evidence: 'verified' } },
     judge: {
       evidence: 'verified',
       env: ['CLAUDE_CONFIG_DIR', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY'],
@@ -227,24 +237,27 @@ export const LAUNCH_ADAPTERS = {
   },
   codex: {
     call: { evidence: 'verified', prompt: 'stdin', args: ({ lastMessageFile }) => ['exec', '--json', '--skip-git-repo-check', '-o', lastMessageFile, '-'], read: readCodexExec },
-    step: { evidence: 'verified' },
+    // `codex exec --help` of codex-cli 0.165.0: "Intended solely for running in environments that are externally sandboxed".
+    step: { evidence: 'verified', unattended: { args: ['--dangerously-bypass-approvals-and-sandbox'], evidence: 'docs' } },
     judge: { evidence: 'verified', env: ['CODEX_HOME', 'OPENAI_API_KEY', 'OPENAI_BASE_URL'], homeEnv: 'CODEX_HOME', verified: /^codex-cli 0\.163\.0$/, access: 'read' },
   },
   opencode: {
     call: { evidence: 'verified', prompt: 'stdin', args: () => ['run', '--format', 'json'], read: readOpenCodeRun },
-    step: { evidence: 'verified' },
+    // `opencode run --help` of 2.1.2 and opencode.ai/docs/permissions: approves every request a rule does not deny.
+    step: { evidence: 'verified', unattended: { args: ['--auto'], evidence: 'docs' } },
     judge: { evidence: 'verified', env: ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY', 'GEMINI_API_KEY', 'OPENROUTER_API_KEY', 'OPENCODE_API_KEY'], verified: /^opencode v2\.1\.2$/, access: 'read' },
   },
   codebuddy: {
     call: { evidence: 'docs', prompt: 'stdin', args: () => ['-p', '--output-format', 'json'], read: readClaudeResult },
-    // Claude's flags and stream, without --effort.
-    step: { evidence: 'docs' },
+    // Claude's flags and stream, without --effort. Its unattended mode is codebuddy.ai/docs/cli/permission-modes.
+    step: { evidence: 'docs', unattended: { args: ['--permission-mode', 'bypassPermissions'], evidence: 'docs' } },
     // CodeBuddy lists about 70 tools whatever `--tools` says.
     judge: { evidence: 'docs', env: ['CODEBUDDY_API_KEY', 'CODEBUDDY_AUTH_TOKEN', 'CODEBUDDY_CONFIG_DIR'], homeEnv: 'CODEBUDDY_CONFIG_DIR', access: 'full' },
   },
-  // One embedded turn with ephemeral state, so no call leaves a session in the member's conversations (#1308).
+  // One embedded turn with ephemeral state, so no call leaves a session in the member's conversations (#1308):
+  // after calls on OpenClaw 2026.8.1 (the first with `agent exec`) and 2026.10.9, `openclaw sessions --all-agents --json` counts 0.
   openclaw: {
-    call: { evidence: 'docs', prompt: 'stdin', args: () => ['agent', 'exec', '--json', '--message-file', '-'], read: readOpenClawExec },
+    call: { evidence: 'verified', prompt: 'stdin', args: () => ['agent', 'exec', '--json', '--message-file', '-'], read: readOpenClawExec },
   },
   cursor: {
     executable: 'cursor-agent',
@@ -287,7 +300,8 @@ export const LAUNCH_ADAPTERS = {
   // agy reads stdin only as stream-json user events. `--print=` is print mode with the prompt left to them; a bare
   // `-p` would take the next flag as its prompt.
   agy: {
-    step: { evidence: 'verified' },
+    // `agy --help` of 1.4.10.
+    step: { evidence: 'verified', unattended: { args: ['--dangerously-skip-permissions'], evidence: 'docs' } },
     // Plan mode with the sandbox reads files but runs no shell and writes nothing in the workspace (agy 1.4.10).
     judge: { evidence: 'verified', env: ['GEMINI_API_KEY', 'GOOGLE_GEMINI_BASE_URL'], access: 'read' },
     call: {

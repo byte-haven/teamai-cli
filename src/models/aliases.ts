@@ -65,6 +65,11 @@ const RESERVED_ALIASES = ['strong', 'fast'] as const;
  */
 const NATIVE_MODEL_ALIASES: ReadonlySet<string> = new Set(['opus', 'sonnet', 'haiku', 'fable', 'inherit', 'default', 'auto', 'lite']);
 
+/** Whether `model` is one of a tool's own model aliases, which names no model id a tool's report can be compared with. */
+export function isNativeModelAlias(model: string): boolean {
+  return NATIVE_MODEL_ALIASES.has(model);
+}
+
 const OPTION_FIELDS: ReadonlySet<string> = new Set(['model', 'effort']);
 
 /** Repo-relative path of the root team aliases file; a namespace's is `models/<ns>/aliases.yaml`. */
@@ -104,6 +109,7 @@ const ALIAS_NAME_RE = /^[a-z][a-z0-9-]*$/;
  * none of their own. Not the extras inheritance: that one covers only tclaude
  * and tcodex (`toolExtrasFor`).
  */
+// oxlint-disable-next-line teamai/tool-facts -- aliases: a tool left out reads only its own catalog, the right default for a new tool
 const ALIAS_BASE_TOOL: Partial<Record<ToolName, ToolName>> = {
   'claude-internal': 'claude',
   tclaude: 'claude',

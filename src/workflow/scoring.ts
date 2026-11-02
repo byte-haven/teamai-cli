@@ -1,7 +1,9 @@
 /**
  * Judge work for workflow passes (#1085). Nothing is queued: open work is computed from the run files, the scorers each
  * run pinned, the label store and the attempt store on every `teamai score --next`. The engine never calls this module,
- * and this module never writes a run file, so scoring cannot move a run's counts, tokens, failure or end time.
+ * and this module never writes a run file, so scoring cannot move a run's counts, tokens, failure or end time. A run whose
+ * steps require their scorers waits for their entries to settle before it ends (scoring-entries.ts), and the local
+ * driver judges its own run's entries through `judgeRunEntries`.
  */
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -11,10 +13,10 @@ import type { LocalConfig } from '../types.js';
 import { log } from '../utils/logger.js';
 import { warnOnce } from '../utils/warn-once.js';
 import {
-  AttemptStore, isRunAttempt, newAttemptId, rawOutputPath, scoresDir, type AttemptRecord, type JudgeDriver, type JudgeFailureCode, type LeasedAttempt, type LeasedRunAttempt,
+  AttemptStore, isRunAttempt, JUDGE_FAILURES, newAttemptId, rawOutputPath, scoresDir, type AttemptRecord, type JudgeDriver, type JudgeFailureCode, type LeasedAttempt, type LeasedRunAttempt,
   type LeasedSessionAttempt, type RunAttempt, type ScoreRequest, type SessionAttempt, type SucceededAttempt,
 } from '../scorers/attempts.js';
-import { batchesScorers, JudgeAnswerSchema, verdictsOf } from '../scorers/batch.js';
+import { batchesScorers, JudgeAnswerSchema, verdictsOf, type JudgeAnswer } from '../scorers/batch.js';
 import { cachedScorerNames, pinScorers } from '../scorers/cache.js';
 import { pinnedDefinition, type PinnedScorer } from '../scorers/pin.js';
 import type { ScorerDefinition } from '../scorers/definition.js';
@@ -24,7 +26,7 @@ import {
 import { observedEffort, observedModel } from '../agent-observation.js';
 import {
   ACCESS_LEVELS, ISOLATIONS, JudgeUsageSchema, sumUsage, type Isolation, type JudgeAccess, type JudgeUsage, type RunSubject, type ScoreLabel, type SessionLabel,
-  type SessionSubject,
+  type SessionSubject, type Decider,
 } from '../scorers/label.js';
 import { LabelStore, reasoningPath, shareFailedLabelHint } from '../scorers/label-store.js';
 import { installedJudgeTools, isJudgeTool, runLocalJudge } from '../scorers/judge.js';
@@ -38,57 +40,15 @@ import { scopeScoring } from '../scorers/settings.js';
 import { answerSchema, evidenceDirOf, sweepEvidence, type Rubrics } from '../scorers/evidence.js';
 import { agreedRunMode } from '../launch-context.js';
 import { sessionLabel, SessionWork, writeSessionEvidence, type JudgedSession, type NamedSession, type SessionEntry } from '../session-flow/session-work.js';
-import { buildEvidence, evidencePlan } from './scoring-evidence.js';
+import { buildEvidence, evidenceHash, evidencePlan, missingEvidence } from './scoring-evidence.js';
+import { decideBeforeJudge, failingLabel, judgedAlone } from './scoring-stages.js';
+import { isUnsettled, judgeablePasses, sameSubject, scoredPasses, verdictEntries, verdictsFrozen } from './scoring-entries.js';
 import { error, ok } from './engine.js';
-import { firstSettled, passesWithin, runPasses, type RunPass } from './loop.js';
 import { stepDefinitions } from './scope.js';
-import { agentPassOf, agentSucceeded } from './step-state.js';
 import { parseStepPath } from './step-path.js';
 import { installOwner, isRunId, readRun, runsDir } from './store.js';
-import type { InlineWorkflow, RunState, WorkflowDefinition, WorkflowEnvelope, WorkflowStep } from './types.js';
+import { isWorkflowFile, workflowRunBy, type InlineWorkflow, type RunState, type WorkflowDefinition, type WorkflowEnvelope, type WorkflowStep } from './types.js';
 
-/** A succeeded pass of a step that lists scorers this run pinned. */
-interface ScorablePass {
-  subject: RunSubject;
-  scorers: string[];
-}
-
-/** Whether this install settled `pass`: its stamp, or, for a pass settled before stamps, a run no other install handed over. */
-export function settledHere(run: RunState, pass: RunPass, install: string): boolean {
-  return pass.installId === undefined ? run.publication === undefined : pass.installId === install;
-}
-
-/**
- * The passes a judge can judge: passes of prompt and workflow steps whose agent succeeded, delivering or not, and of a
- * `for_each` step only its items.
- */
-function judgeablePasses(run: RunState): Array<{ pass: RunPass; definition: WorkflowStep }> {
-  const definitionOf = stepDefinitions(run);
-  return runPasses(run, agentPassOf).flatMap((pass) => {
-    const definition: WorkflowStep | undefined = definitionOf(pass.step);
-    if (!agentSucceeded(pass) || !definition) return [];
-    if (definition.forEach && parseStepPath(pass.step).at(-1)?.index === undefined) return [];
-    return [{ pass, definition }];
-  });
-}
-
-/**
- * The passes of `run` this install may judge: judgeable passes of steps that list a scorer the run pinned. A prompt pass
- * belongs to the install that settled it; a workflow pass to the install that settled its first child that has a
- * stamp. Sampling is left to the caller.
- */
-export function scoredPasses(run: RunState, install: string): ScorablePass[] {
-  const all = runPasses(run, agentPassOf);
-  const pinned = run.scorers ?? {};
-  return judgeablePasses(run).flatMap(({ pass, definition }) => {
-    const scorers = (definition.scorers?.names ?? []).filter((name) => Object.hasOwn(pinned, name));
-    if (scorers.length === 0) return [];
-    const owner = definition.workflow === undefined ? pass
-      : firstSettled(passesWithin(run, all, pass.step, pass.pass).filter((child) => child.installId !== undefined));
-    if (!settledHere(run, owner ?? pass, install)) return [];
-    return [{ subject: { runId: run.id, step: pass.step, pass: pass.pass }, scorers }];
-  });
-}
 
 /** What a driver says when it asks for judge work. */
 export interface JudgeRequest {
@@ -135,7 +95,9 @@ const SubmitPayloadSchema = z.object({
 type SubmitPayload = z.infer<typeof SubmitPayloadSchema>;
 export type JudgeSubmission =
   | { driver: JudgeDriver; outcome: 'success'; answer: NonNullable<SubmitPayload['answer']>; judge?: SubmitPayload['judge'] }
-  | { driver: JudgeDriver; outcome: 'released' | 'failed'; judge?: SubmitPayload['judge'] };
+  | { driver: JudgeDriver; outcome: 'released'; judge?: SubmitPayload['judge'] }
+  /** `code` is the local judge's own failure, set in process only: the submitted JSON has no field for it. */
+  | { driver: JudgeDriver; outcome: 'failed'; code?: JudgeFailureCode; judge?: SubmitPayload['judge'] };
 
 function issueText(issues: z.ZodIssue[]): string {
   const issue = issues[0];
@@ -192,24 +154,18 @@ async function recentRuns(config: LocalConfig, now: string, kept: ReadonlySet<st
     .filter((run) => run.status === 'running' || kept.has(run.id) || Date.parse(run.updatedAt) + ENTRY_WINDOW_MS > Date.parse(now));
 }
 
-function sameSubject(label: ScoreLabel, scorer: string, sourceHash: string, subject: RunSubject): boolean {
-  return label.source === 'workflow' && label.scorer === scorer && label.rubric.sourceHash === sourceHash
-    && label.subject.runId === subject.runId && label.subject.step === subject.step && label.subject.pass === subject.pass;
-}
-
 /** `defaults.scorers.batch` in effect at a step: that of the workflow file it is in, else of the one around that. */
 function workflowBatch(run: RunState, step: string): boolean | undefined {
   let workflow: WorkflowDefinition | InlineWorkflow | undefined = run.definition;
   let batch = run.definition.defaults?.scorers?.batch;
-  for (const { id } of parseStepPath(step).slice(0, -1)) {
+  let prefix = '';
+  for (const segment of step.split('.').slice(0, -1)) {
+    const id = parseStepPath(segment)[0]?.id ?? segment;
     const parent: WorkflowStep | undefined = workflow?.steps.find((candidate) => candidate.id === id);
-    if (typeof parent?.workflow === 'string') {
-      const named: WorkflowDefinition | undefined = run.workflows?.[parent.workflow];
-      batch = named?.defaults?.scorers?.batch ?? batch;
-      workflow = named;
-    } else {
-      workflow = parent?.workflow;
-    }
+    workflow = parent && workflowRunBy(run, parent, prefix);
+    // A workflow file, named or admitted, sets its own; an inline workflow keeps the one around it.
+    if (workflow && isWorkflowFile(workflow)) batch = workflow.defaults?.scorers?.batch ?? batch;
+    prefix = `${prefix}${segment}.`;
   }
   return batch;
 }
@@ -241,12 +197,17 @@ async function scoreEntries(config: LocalConfig, now: string, teamBatch: boolean
     const requested = requests.filter((request) => request.subject.runId === run.id)
       .sort((left, right) => left.requestedAt.localeCompare(right.requestedAt) || left.scorer.localeCompare(right.scorer))
       .flatMap((request) => entryOf(request.scorer, request.pin, request.subject, request));
-    const sampled = scoredPasses(run, install).flatMap(({ subject, scorers }) => scorers.flatMap((scorer) => {
-      const pin = run.scorers?.[scorer];
-      const definition = pin && pinnedDefinition(scorer, pin);
-      if (!pin || !definition || !isSampled(scorer, subject, definition.samplingRate)) return [];
-      return entryOf(scorer, pin, subject);
-    }));
+    const definitionOf = stepDefinitions(run);
+    // Every pass of a step whose scorers have `sampling: all` is judged, until its steps end and freeze the verdicts.
+    const sampled = scoredPasses(run, install).flatMap(({ subject, scorers }) => {
+      const all = definitionOf(subject.step)?.scorers?.sampling === 'all';
+      return all && verdictsFrozen(run) ? [] : scorers.flatMap((scorer) => {
+        const pin = run.scorers?.[scorer];
+        const definition = pin && pinnedDefinition(scorer, pin);
+        if (!pin || !definition || !(all || isSampled(scorer, subject, definition.samplingRate))) return [];
+        return entryOf(scorer, pin, subject);
+      });
+    });
     return [...sampled.filter((entry) => !requested.some((request) => request.id === entry.id)), ...requested];
   });
 }
@@ -377,10 +338,8 @@ function sameChoice(left: JudgeChoice, right: JudgeChoice): boolean {
 
 type JudgeChoice = Pick<LeasedAttempt['judge'], 'tool' | 'model' | 'by' | 'noModel'>;
 
-interface ClosedEntry {
-  ref: string;
-  code: string;
-}
+/** An entry that settled unscored while a lease was looked for: its evidence was empty, or its scorer's check could not run. */
+type ClosedEntry = { ref: string; code: 'evidence_empty' } | { ref: string; code: 'check_could_not_run'; message: string };
 
 /** Work none of this driver's tools can run the scorer's model for, left open for a driver whose tools can. */
 export interface SkippedEntry {
@@ -394,8 +353,11 @@ type OneLease =
   | { kind: 'lease'; lease: Awaited<ReturnType<typeof leaseAnswer>>; skipped: SkippedEntry[] }
   | { kind: 'idle'; open: number; leased: number; skipped: SkippedEntry[] };
 
-/** `busy`: another process holds the attempts lock. */
-export type TakenLease = (OneLease & { closed: ClosedEntry[] }) | { kind: 'busy' };
+/**
+ * `busy`: another process holds the attempts lock. `decided`: the labels a stage before the judge gave while the lease
+ * was looked for (#1247), each entry settled with no judge.
+ */
+export type TakenLease = (OneLease & { closed: ClosedEntry[]; decided: SucceededAttempt[] }) | { kind: 'busy' };
 
 /**
  * The one way to get judge work; `workflow next` never hands it out. Releases a live lease of this driver that it no
@@ -410,19 +372,23 @@ export type TakenLease = (OneLease & { closed: ClosedEntry[] }) | { kind: 'busy'
  */
 export async function takeJudgeLease(config: LocalConfig, request: JudgeRequest, now: string): Promise<TakenLease> {
   const earlier: ClosedEntry[] = [];
+  const decided: SucceededAttempt[] = [];
   for (;;) {
     const taken = await takeOneLease(config, request, now);
     switch (taken.kind) {
-      case 'evidence_empty':
+      case 'closed':
         earlier.push(...taken.closed);
         // A named session is open again after a failed attempt, so reading it again would fail again.
-        if (request.entries?.source === 'session') return { kind: 'idle', open: 0, leased: 0, skipped: [], closed: earlier };
+        if (request.entries?.source === 'session') return { kind: 'idle', open: 0, leased: 0, skipped: [], closed: earlier, decided };
+        break;
+      case 'decided':
+        decided.push(...taken.attempts);
         break;
       case 'raced':
         break;
       case 'lease':
       case 'idle':
-        return { ...taken, closed: earlier };
+        return { ...taken, closed: earlier, decided };
       case 'busy':
         return taken;
       default: {
@@ -449,13 +415,13 @@ function entrySources(entries: JudgeRequest['entries']): { named?: NamedSession;
 }
 
 /**
- * What the attempts lock decided: a lease, an unreadable session that closed, nothing to lease, or `raced`: the session
+ * What the attempts lock decided: a lease, an unreadable subject that closed, nothing to lease, or `raced`: the session
  * to lease is not the one read before the lock, since another driver took that one meanwhile.
  */
 type LockedLease =
   | { kind: 'workflow'; members: Members; handedBack: boolean }
   | { kind: 'session'; members: SessionMembers; judged: JudgedSession }
-  | { kind: 'evidence_empty'; closed: ClosedEntry[] }
+  | { kind: 'closed'; closed: ClosedEntry[] }
   | { kind: 'raced' }
   | { kind: 'none' };
 
@@ -513,7 +479,16 @@ export async function openJudgeEntries(config: LocalConfig, now: string): Promis
   return [...runs, ...sessions].filter((entry) => isOpenEntry(entry, { limited, released: new Set(), named: false })).length;
 }
 
-async function takeOneLease(config: LocalConfig, request: JudgeRequest, now: string): Promise<OneLease | { kind: 'busy' } | { kind: 'evidence_empty'; closed: ClosedEntry[] } | { kind: 'raced' }> {
+/** The answer a stage gives the members of a lease: each scorer's best label below passing, with what decided it. */
+function stageAnswer(members: Members, reasoning: string): JudgeAnswer {
+  const [only, ...more] = members;
+  const answer = (member: Member) => ({ label: failingLabel(member.entry.definition).value, reasoning });
+  return more.length === 0 ? answer(only) : Object.fromEntries(members.map((member) => [member.entry.definition.name, answer(member)]));
+}
+
+async function takeOneLease(
+  config: LocalConfig, request: JudgeRequest, now: string,
+): Promise<OneLease | { kind: 'busy' } | { kind: 'closed'; closed: ClosedEntry[] } | { kind: 'decided'; attempts: SucceededAttempt[] } | { kind: 'raced' }> {
   const requested = await requestedEntries(config, request, now);
   if (!requested) return { kind: 'idle', open: 0, leased: 0, skipped: [] };
   const { scoring, all, runs, sessions, captured, named } = requested;
@@ -619,7 +594,7 @@ async function takeOneLease(config: LocalConfig, request: JudgeRequest, now: str
       });
       if (!prepared.read.ok) {
         for (const member of tried) await AttemptStore.write(config, { ...taken(member), status: 'failed', code: 'evidence_empty', settledAt: now });
-        return { kind: 'evidence_empty', closed: tried.map((member) => ({ ref: leaseRefOf({ entry: member.entry.id, attempt }), code: 'evidence_empty' })) };
+        return { kind: 'closed', closed: tried.map((member) => ({ ref: leaseRefOf({ entry: member.entry.id, attempt }), code: 'evidence_empty' })) };
       }
       const { judged } = prepared.read;
       const leased = (member: (typeof tried)[number]): SessionMember => ({ entry: member.entry, attempt: { ...taken(member), status: 'leased', session: judged.context } });
@@ -655,8 +630,10 @@ async function takeOneLease(config: LocalConfig, request: JudgeRequest, now: str
         continue;
       }
       const mates: Array<{ entry: RunEntry; choice: JudgeChoice }> = [];
-      for (const other of entry.batch ? runs : []) {
+      const alone = (judged: RunEntry) => judgedAlone(judged.run, judged.subject, judged.definition);
+      for (const other of entry.batch && !alone(entry) ? runs : []) {
         if (other === entry || other.subject.runId !== entry.subject.runId || other.subject.step !== entry.subject.step || other.subject.pass !== entry.subject.pass) continue;
+        if (alone(other)) continue;
         const choice = chooseJudgeModel(aliases, other.definition, request.judge.tools);
         if (choice.ok && sameChoice(choice.choice, chosen.choice) && leasable(other) && await isFresh(other)) mates.push({ entry: other, choice: choice.choice });
       }
@@ -686,15 +663,43 @@ async function takeOneLease(config: LocalConfig, request: JudgeRequest, now: str
         });
         if (failed.status === 'busy') return { kind: 'busy' };
         await fs.rm(evidenceDir(config, attempt.attempt), { recursive: true, force: true, maxRetries: 3 });
-        return { kind: 'evidence_empty', closed: leased.members.map((member) => ({ ref: leaseRefOf(member.attempt), code: built.code })) };
+        return { kind: 'closed', closed: leased.members.map((member) => ({ ref: leaseRefOf(member.attempt), code: built.code })) };
       }
-      return { kind: 'lease', lease: await leaseAnswer(config, { source: 'workflow', members: leased.members, handedBack: leased.handedBack }), skipped };
+      const [only, ...more] = leased.members;
+      const check = more.length === 0 && only.entry.definition.check ? { scorer: only.entry.scorer, check: only.entry.definition.check, expiresAt: attempt.expiresAt } : undefined;
+      const stage = await decideBeforeJudge(entry.run, entry.subject, check);
+      switch (stage.kind) {
+        case 'unrunnable': {
+          log.warn(`${stage.message} Its entry settles unscored; fix the check, then score the pass again with teamai score --run.`);
+          const failed = await AttemptStore.locked(config, async () => {
+            const current = await AttemptStore.get(config, attempt.entry, attempt.attempt);
+            if (current?.status === 'leased') await AttemptStore.write(config, { ...current, status: 'failed', code: 'check_could_not_run', settledAt: now });
+          });
+          if (failed.status === 'busy') return { kind: 'busy' };
+          await fs.rm(evidenceDir(config, attempt.attempt), { recursive: true, force: true, maxRetries: 3 });
+          return { kind: 'closed', closed: [{ ref: leaseRefOf(attempt), code: 'check_could_not_run', message: stage.message }] };
+        }
+        case 'decided': {
+          // Published with the next label a judge submits, or by the caller, as a drain publishes once at its end.
+          const settled = await labelJudgeLease(config, leaseRefOf(attempt), {
+            driver: request.driver, outcome: 'success', answer: stageAnswer(leased.members, stage.reasoning),
+          }, now, { decidedBy: stage.by, publish: false });
+          if ('error' in settled) return settled.error.code === 'busy' ? { kind: 'busy' } : { kind: 'raced' };
+          return { kind: 'decided', attempts: [...settled.attempts] };
+        }
+        case 'judge':
+          return { kind: 'lease', lease: await leaseAnswer(config, { source: 'workflow', members: leased.members, handedBack: leased.handedBack }), skipped };
+        default: {
+          const unhandled: never = stage;
+          return unhandled;
+        }
+      }
     }
     case 'session': {
       await writeSessionEvidence(evidenceDir(config, leased.members[0].attempt.attempt), leased.judged, rubricsOf(leased.members, (member) => member.entry.definition));
       return { kind: 'lease', lease: await leaseAnswer(config, { source: 'session', members: leased.members }), skipped };
     }
-    case 'evidence_empty':
+    case 'closed':
     case 'raced':
       return leased;
     case 'none':
@@ -719,9 +724,13 @@ export async function nextJudgeLease(config: LocalConfig, request: JudgeRequest,
   const taken = await takeJudgeLease(config, request, now);
   switch (taken.kind) {
     case 'lease':
-      return ok({ lease: taken.lease, ...(taken.closed.length ? { closed: taken.closed } : {}), ...(taken.skipped.length ? { skipped: taken.skipped } : {}) });
-    case 'idle':
-      return ok({ idle: { open: taken.open, leased: taken.leased }, ...(taken.closed.length ? { closed: taken.closed } : {}), ...(taken.skipped.length ? { skipped: taken.skipped } : {}) });
+    case 'idle': {
+      const found = taken.kind === 'lease' ? { lease: taken.lease } : { idle: { open: taken.open, leased: taken.leased } };
+      return ok({
+        ...found, ...(taken.closed.length ? { closed: taken.closed } : {}), ...(taken.skipped.length ? { skipped: taken.skipped } : {}),
+        ...(taken.decided.length ? { decided: taken.decided.map((attempt) => labelAnswer(config, attempt)) } : {}),
+      });
+    }
     case 'busy':
       return error('busy', 'The judge attempts are locked by another process. Ask again.');
     default: {
@@ -785,8 +794,8 @@ type Returned = { kind: 'returned'; status: 'released' | 'failed' };
 type SubmittedLease = SettledLease | Returned;
 
 function labelAnswer(config: LocalConfig, attempt: SucceededAttempt): Record<string, unknown> {
-  const { label, score, passed, version } = attempt.verdict;
-  return { scorer: attempt.scorer, subject: attempt.subject, label, score, passed, labelId: attempt.labelId, reasoning: reasoningPath(config, version) };
+  const { label, score, passed, version, decidedBy } = attempt.verdict;
+  return { scorer: attempt.scorer, subject: attempt.subject, label, score, passed, ...(decidedBy ? { decidedBy } : {}), labelId: attempt.labelId, reasoning: reasoningPath(config, version) };
 }
 
 /** `{ label }` for a lease of one scorer, `{ labels }` in the step's order for a batch. */
@@ -911,6 +920,10 @@ async function settleJudgeLease<T extends { kind: string }>(
       return settle(leased);
     }
     const { run } = leased;
+    if (verdictsFrozen(run) && leased.members.some(({ attempt }) => stepDefinitions(run)(attempt.subject.step)?.scorers?.sampling === 'all')) {
+      for (const { attempt } of leased.members) await AttemptStore.write(config, { ...attempt, status: 'released', settledAt: now });
+      return error('entry_closed', `Run ${run.id} froze this entry's verdict when its steps ended, so the answer was not recorded.`);
+    }
     for (const { attempt } of leased.members) {
       const requestedAt = (await AttemptStore.request(config, attempt.entry))?.requestedAt;
       const state = entryState({ labels: [], attempts: await AttemptStore.ofEntry(config, attempt.entry), subjectChangedAt: run.updatedAt, requestedAt, now });
@@ -987,19 +1000,25 @@ function toSucceeded(attempt: LeasedAttempt, settled: { settledAt: string; usage
  * With `publish: false` the labels stay pending, for the next pull to publish.
  */
 async function labelJudgeLease(
-  config: LocalConfig, ref: string, submission: Extract<JudgeSubmission, { outcome: 'success' }>, now: string, { local, publish = true }: { local?: LocalRun; publish?: boolean } = {},
+  config: LocalConfig, ref: string, submission: Extract<JudgeSubmission, { outcome: 'success' }>, now: string,
+  { local, publish = true, decidedBy = 'judge' }: { local?: LocalRun; publish?: boolean; decidedBy?: Decider } = {},
 ): Promise<SettledLease> {
   const result = await settleJudgeLease(config, ref, submission.driver, now, async (lease): Promise<Labelled | Refusal> => {
     switch (lease.source) {
-      case 'workflow':
+      case 'workflow': {
+        const hash = await evidenceHash(evidenceDir(config, lease.members[0].attempt.attempt));
         return labelMembers({ config, submission, now, local, members: lease.members, labelOf: (attempt, { scorer, rubric, label, score, passed, judge, scoredAt }) => {
           const judged = evidencePlan(lease.run, attempt.subject).passes;
           const reported = judged.flatMap((pass) => pass.used ?? []);
           const used = reported.length > 0 ? { skills: [...new Set(reported.flatMap((each) => each.skills))].sort() } : undefined;
           // The pass's mode, or the one every pass a workflow step ran agrees on: never the judge's.
           const runMode = agreedRunMode(judged.map((pass) => pass.runMode));
-          return { label: { scorer, rubric, label, score, passed, source: 'workflow', subject: attempt.subject, ...(used ? { used } : {}), judge, ...(runMode ? { runMode } : {}), scoredAt } };
+          return { label: {
+            scorer, rubric, label, score, passed, source: 'workflow', subject: attempt.subject, ...(used ? { used } : {}), judge, ...(runMode ? { runMode } : {}),
+            decidedBy, ...(hash ? { evidenceHash: hash } : {}), scoredAt,
+          } };
         } });
+      }
       case 'session':
         return labelMembers({ config, submission, now, local, members: lease.members, labelOf: (attempt, verdict) => ({
           label: sessionLabel(verdict, attempt.subject, attempt.session), prompt: attempt.session.prompt, sessionId: attempt.subject.sessionId,
@@ -1059,7 +1078,8 @@ async function labelMembers<T extends LeasedAttempt>({ config, submission, now, 
     const { id, version } = await LabelStore.append(config, label, verdict.reasoning, prompt);
     if (!label.passed) log.info(shareFailedLabelHint(reasoningPath(config, version), sessionId));
     const succeeded = toSucceeded(attempt, {
-      settledAt: now, ...usageOnHead(submission, members, attempt), labelId: id, verdict: { label: label.label, score: label.score, passed: label.passed, version },
+      settledAt: now, ...usageOnHead(submission, members, attempt), labelId: id,
+      verdict: { label: label.label, score: label.score, passed: label.passed, version, ...(label.source === 'workflow' && label.decidedBy ? { decidedBy: label.decidedBy } : {}) },
     });
     await AttemptStore.write(config, succeeded);
     return succeeded;
@@ -1076,7 +1096,7 @@ async function returnJudgeLease(config: LocalConfig, ref: string, submission: Ex
       const settled = { settledAt: now, ...usageOnHead(submission, members, attempt) };
       const next: AttemptRecord = submission.outcome === 'released'
         ? { ...attempt, ...settled, status: 'released' }
-        : { ...attempt, ...settled, status: 'failed', code: 'judge_failed' };
+        : { ...attempt, ...settled, status: 'failed', code: submission.code ?? 'judge_failed' };
       await AttemptStore.write(config, next);
     }
     return { kind: 'returned', status: submission.outcome };
@@ -1190,7 +1210,7 @@ async function closeSessionLease(config: LocalConfig, members: JudgedMembers<Ses
  */
 export async function judgeLease(
   config: LocalConfig, ref: string, driver: JudgeDriver,
-  { clock = () => new Date().toISOString(), publish = true, group }: { clock?: () => string; publish?: boolean; group?: string } = {},
+  { clock = () => new Date().toISOString(), publish = true, group, signal }: { clock?: () => string; publish?: boolean; group?: string; signal?: AbortSignal } = {},
 ): Promise<SettledLease> {
   const key = parseLeaseRef(ref);
   const attempt = key && await AttemptStore.get(config, key.entry, key.attempt);
@@ -1219,7 +1239,7 @@ export async function judgeLease(
     const refused = await claimSessionJudge(config, lease.members, ref, clock());
     if (refused) return refused;
   }
-  const result = await runLocalJudge({ tool: attempt.judge.tool, model: attempt.judge.model, evidence, schema: answerSchema(rubrics), isolation, ...(group !== undefined ? { group } : {}) });
+  const result = await runLocalJudge({ tool: attempt.judge.tool, model: attempt.judge.model, evidence, schema: answerSchema(rubrics), isolation, ...(group !== undefined ? { group } : {}), ...(signal ? { signal } : {}) });
   const verdicts = result.ok ? verdictsOf(members, (member) => member.definition, result.answer) : undefined;
   if (!result.ok || !verdicts?.ok) {
     const spent = result.ok ? result.judge.usage : result.usage;
@@ -1263,10 +1283,96 @@ export async function runJudgeLease(config: LocalConfig, ref: string, value: unk
   return settledAnswer(config, ref, await judgeLease(config, ref, parsed.data.driver, options));
 }
 
-/** What `teamai score --run <id> --step <path> [--pass <n>] --scorer <name>… [--queue] [--batch]` asks for. */
+/** Why this install cannot judge at all, or undefined. */
+async function scoringOff(config: LocalConfig): Promise<string | undefined> {
+  const unavailable = scoringUnavailable(config);
+  if (unavailable) return unavailable;
+  const scoring = await scopeScoring(config);
+  return scoring.ok ? undefined : scoring.reason;
+}
+
+/**
+ * Why this machine cannot judge with `scorers`, or undefined: scoring is off in this scope, the team's scoring settings
+ * cannot be read, no judge tool is on PATH, or no judge tool here runs a scorer's model.
+ */
+export async function judgeUnavailable(config: LocalConfig, scorers: Record<string, PinnedScorer>): Promise<string | undefined> {
+  const off = await scoringOff(config);
+  if (off) return off;
+  const tools = installedJudgeTools([]);
+  if (tools.length === 0) return 'No judge tool is on PATH: install Claude Code, Codex, OpenCode or CodeBuddy.';
+  const aliases = await loadModelAliases(config);
+  for (const [name, pin] of Object.entries(scorers)) {
+    const definition = pinnedDefinition(name, pin);
+    if (!definition) return `This teamai cannot read scorer ${name}. Update teamai.`;
+    const chosen = chooseJudgeModel(aliases, definition, tools);
+    if (!chosen.ok) return chosen.message;
+  }
+  return undefined;
+}
+
+/** What one round of the local judge loop did. */
+export type RunJudging =
+  | { kind: 'settled'; count: number }
+  /** Entries stay open that no judge on this machine can settle; the message says why and what to do. */
+  | { kind: 'skipped'; message: string }
+  /** Another process holds the attempts lock. */
+  | { kind: 'busy' }
+  /** `signal` stopped the judge: its lease and the entries left open settle when the run's timeout passes. */
+  | { kind: 'stopped' };
+
+/**
+ * The local driver's judge loop: judges the open entries of `runId`'s `sampling: all` scorers with this machine's judge
+ * tools, leasing only those entries, as `scoreOnDemand` judges a pass. A judge that fails is submitted failed at once, so
+ * its entry settles now instead of when its lease lapses. Any other driver may still judge them with
+ * `teamai score --next`.
+ */
+export async function judgeRunEntries(config: LocalConfig, runId: string, cwd: string, signal?: AbortSignal): Promise<RunJudging> {
+  const run = await readRun(config, runId);
+  if (typeof run !== 'object') return { kind: 'settled', count: 0 };
+  const open = (await verdictEntries(config, run, new Date().toISOString())).filter(isUnsettled);
+  if (open.length === 0) return { kind: 'settled', count: 0 };
+  const skipped = (reason: string): RunJudging => ({
+    kind: 'skipped',
+    message: `${open.length} judge entries of run ${runId} need a judge this machine cannot run (${reason}). Judge them with teamai score --next on an install that can, or they settle unscored when the run's timeout passes.`,
+  });
+  const off = await scoringOff(config);
+  if (off) return skipped(off);
+  const [tool, ...tools] = installedJudgeTools(open.flatMap(({ subject }) => evidencePlan(run, subject).passes.flatMap((judged) => judged.tool ?? [])));
+  if (!tool) return skipped('no judge tool is on PATH');
+  const driver = driverIdentity('local', cwd);
+  const entries = open.map(({ scorer, subject }) => entryIdOf(scorer, subject));
+  let count = 0;
+  for (;;) {
+    if (signal?.aborted) return { kind: 'stopped' };
+    const taken = await takeJudgeLease(config, { driver, judge: { isolation: 'verified', tools: [tool, ...tools] }, running: [], entries: { source: 'workflow', ids: entries } }, new Date().toISOString());
+    if (taken.kind === 'busy') return taken;
+    count += taken.closed.length + taken.decided.length;
+    if (taken.kind === 'idle') {
+      if (count > 0) return { kind: 'settled', count };
+      return skipped(taken.skipped.map((entry) => entry.message).join(' ') || (taken.leased > 0 ? 'another driver holds their judge leases' : 'no judge here meets the isolation they need'));
+    }
+    const judged = await judgeLease(config, taken.lease.ref, driver, signal ? { signal } : {});
+    // A judge stopped by the signal did not fail: its lease is left for the timeout.
+    if (signal?.aborted) return { kind: 'stopped' };
+    if (!('error' in judged)) {
+      count += judged.attempts.length;
+      continue;
+    }
+    if (judged.error.code === 'busy') return { kind: 'busy' };
+    const { subject } = taken.lease;
+    log.warn(`The judge of ${'step' in subject ? subject.step : subject.sessionId} failed, so its entry settles unscored: ${judged.error.message}`);
+    const code = JUDGE_FAILURES.find((failure) => failure === judged.error.code);
+    const failed = await submitJudgeLease(config, taken.lease.ref, { driver, outcome: 'failed', ...(code ? { code } : {}) });
+    if ('error' in failed) return failed.error.code === 'busy' ? { kind: 'busy' } : skipped(failed.error.message);
+    count += 1;
+  }
+}
+
+/** What `teamai score --run <id> [--step <path>] [--pass <n>] --scorer <name>… [--queue] [--batch]` asks for. */
 export interface ScoreDemand {
   run: string;
-  step: string;
+  /** Omitted: the one step of the run whose definition lists every scorer asked for. */
+  step?: string;
   /** Omitted: the step's latest succeeded pass. */
   pass?: number;
   scorers: readonly string[];
@@ -1292,15 +1398,36 @@ export async function scoreOnDemand(config: LocalConfig, demand: ScoreDemand, no
     return error('run_not_found', `Run ${demand.run} is not on this machine. ${ids.length > 0 ? `Runs here, newest first: ${ids.join(', ')}.` : 'This scope has no runs.'}`);
   }
   const judgeable = judgeablePasses(run).map(({ pass }) => pass);
-  const ofStep = judgeable.filter((pass) => pass.step === demand.step).map((pass) => pass.pass).sort((left, right) => left - right);
+  const steps = [...new Set(judgeable.map((pass) => pass.step))];
+  let { step } = demand;
+  if (step === undefined) {
+    const named = demand.scorers.join(', ');
+    // The steps whose definition lists every scorer, whether they succeeded, failed or never ran: --step may be left out
+    // only when the workflow lists the scorer on one step.
+    const definitionOf = stepDefinitions(run);
+    const listing = [...new Set(run.steps.map((state) => state.id).filter((stepPath) => {
+      const definition = definitionOf(stepPath);
+      if (!definition || (definition.forEach && parseStepPath(stepPath).at(-1)?.index === undefined)) return false;
+      return demand.scorers.every((scorer) => definition.scorers?.names.includes(scorer));
+    }))];
+    if (listing.length > 1) return error('step_ambiguous', `Run ${run.id} lists scorer ${named} on steps ${listing.join(', ')}. Pass --step <path> to pick one.`);
+    [step] = listing;
+    if (step === undefined) {
+      return error('step_not_found', `Run ${run.id} lists scorer ${named} on no step. ${steps.length > 0 ? `Pass --step <path> to pick one: ${steps.join(', ')}.` : 'No step of it succeeded.'}`);
+    }
+  }
+  const ofStep = judgeable.filter((pass) => pass.step === step).map((pass) => pass.pass).sort((left, right) => left - right);
   const latest = ofStep.at(-1);
   if (latest === undefined) {
-    const steps = [...new Set(judgeable.map((pass) => pass.step))];
-    return error('step_not_found', `Step ${demand.step} has no succeeded pass in run ${run.id}. ${steps.length > 0 ? `Steps with one: ${steps.join(', ')}.` : 'No step of it succeeded.'}`);
+    return error('step_not_found', `Step ${step} has no succeeded pass in run ${run.id}. ${steps.length > 0 ? `Steps with one: ${steps.join(', ')}.` : 'No step of it succeeded.'}`);
   }
   const pass = demand.pass ?? latest;
-  if (!ofStep.includes(pass)) return error('pass_not_found', `Pass ${pass} of step ${demand.step} did not succeed in run ${run.id}. Succeeded passes: ${ofStep.join(', ')}.`);
-  const subject: RunSubject = { runId: run.id, step: demand.step, pass };
+  if (!ofStep.includes(pass)) return error('pass_not_found', `Pass ${pass} of step ${step} did not succeed in run ${run.id}. Succeeded passes: ${ofStep.join(', ')}.`);
+  const subject: RunSubject = { runId: run.id, step, pass };
+  const missing = await missingEvidence(run, subject);
+  if (missing.length > 0) {
+    return error('evidence_missing', `Pass ${pass} of step ${step} in run ${run.id} cannot be scored: no longer on this machine: ${missing.join('; ')}. Restore what is missing, or score another pass. No label was written.`);
+  }
   const cached = await pinScorers(config, demand.scorers.filter((name) => !Object.hasOwn(run.scorers ?? {}, name)));
   const asked: Array<{ scorer: string; pin: PinnedScorer }> = [];
   for (const scorer of new Set(demand.scorers)) {
@@ -1325,24 +1452,47 @@ export async function scoreOnDemand(config: LocalConfig, demand: ScoreDemand, no
   const ids = asked.map(({ scorer }) => entryIdOf(scorer, subject));
   const labelled: SucceededAttempt[] = [];
   let published = true;
+  // A scorer that closed unscored fails the command, but only once the other scorers' leases are judged, so none is left
+  // for another driver to wait out.
+  let unscored: ReturnType<typeof error> | undefined;
+  /** `failure`, with the labels the other scorers got, when they got any. */
+  const keeping = ({ error: failure }: ReturnType<typeof error>): WorkflowEnvelope => {
+    if (labelled.length === 0) return { error: failure };
+    const kept = labelled.map((attempt) => `${attempt.scorer}: ${attempt.verdict.label}`).join(', ');
+    return { error: { ...failure, message: `${failure.message} Kept the label of ${kept}.`, labels: labelled.map((attempt) => labelAnswer(config, attempt)) } };
+  };
   for (;;) {
     const taken = await takeJudgeLease(config, { driver, judge: { isolation: 'verified', tools: [tool, ...tools] }, running: [], entries: { source: 'workflow', ids } }, now);
     if (taken.kind === 'busy') return error('busy', 'The judge attempts are locked by another process. Ask again.');
-    if (taken.closed.some((closed) => closed.code === 'evidence_empty')) {
-      return error('evidence_empty', 'No recorded evidence could be read for this pass. Restore its commits or session, then run this command again.');
+    if (taken.decided.length > 0) {
+      labelled.push(...taken.decided);
+      const delivered = await publishLabels(config, { kind: 'labelled', attempts: taken.decided });
+      published &&= 'published' in delivered && delivered.published;
+    }
+    for (const closed of taken.closed) {
+      switch (closed.code) {
+        case 'evidence_empty':
+          unscored ??= error('evidence_empty', 'No recorded evidence could be read for this pass. Restore its commits or session, then run this command again.');
+          break;
+        case 'check_could_not_run':
+          unscored ??= error('check_could_not_run', `${closed.message} Fix the check, then run this command again. No label was written.`);
+          break;
+        default: {
+          const unhandled: never = closed;
+          return unhandled;
+        }
+      }
     }
     if (taken.kind === 'idle') {
       if (taken.skipped.length === 0) break;
-      const message = taken.skipped.map((skipped) => skipped.message).join(' ');
-      if (labelled.length === 0) return error('judge_model_unavailable', message);
-      const kept = labelled.map((attempt) => `${attempt.scorer}: ${attempt.verdict.label}`).join(', ');
-      return { error: { code: 'judge_model_unavailable', message: `${message} Kept the label of ${kept}.`, labels: labelled.map((attempt) => labelAnswer(config, attempt)) } };
+      return keeping(error('judge_model_unavailable', taken.skipped.map((skipped) => skipped.message).join(' ')));
     }
     const judged = await judgeLease(config, taken.lease.ref, driver);
     if ('error' in judged) return judged;
     labelled.push(...judged.attempts);
     published &&= judged.published;
   }
+  if (unscored) return keeping(unscored);
   if (labelled.length === 0) return error('entry_leased', 'Another driver holds the judge lease for this pass. Retry once it settles or lapses (30 minutes), or add --queue.');
   return ok({ ...labelsAnswer(config, labelled), published });
 }

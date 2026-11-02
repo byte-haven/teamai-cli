@@ -1,7 +1,8 @@
 /** Before a run: what describe asks the person, and whether a start carries every answer it needs. */
 import { isLaunchTool, LAUNCH_ORDER, type LaunchTool } from '../../../tool-launch/tools.js';
 import { TOOLS } from '../../../tools.js';
-import type { LocalConfig, ToolId } from '../../../types.js';
+import type { LocalConfig } from '../../../types.js';
+import type { ToolId } from '../../../tools.js';
 import type { GateGuards, WorkflowDescription } from '../../describe.js';
 import { INVOKE_ASK_NEED, unattendedReason, type Judging } from '../../protocol.js';
 import { envAdvice } from '../../requirements.js';
@@ -46,9 +47,12 @@ export function neededAnswers(description: WorkflowDescription): StartAnswer[] {
   ];
 }
 
-/** Why `description` must run with the local driver, or undefined when this driver runs it: its local route. */
+/** Why `description` must run with the local driver, or undefined when this driver runs it: its benchmark trials, or its local route. */
 export function localReason(description: WorkflowDescription): string | undefined {
   const { name, facts } = description;
+  if (facts.held.some((held) => held.missing.includes('prepare'))) {
+    return `${name} is a benchmark, whose trials run only on a driver that declares a sandbox, and this driver does not. Add --sandbox on a machine that is one.`;
+  }
   const route = facts.localRoute;
   if (!route) return undefined;
   const keys = facts.held.find((held) => held.step === route.held)?.env ?? [];
@@ -191,6 +195,8 @@ function typeOf(schema: OutputSchema): string {
     case 'number':
     case 'boolean':
     case 'object':
+    case 'json':
+    case 'workflow':
       return schema.type;
     case 'enum':
       return `one of ${schema.values.join(', ')}`;
