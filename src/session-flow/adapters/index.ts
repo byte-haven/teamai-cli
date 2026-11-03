@@ -15,13 +15,19 @@ import { CursorAdapter } from './cursor.js';
 import { OpencodeAdapter } from './opencode.js';
 import { AgyAdapter, agyStoreRoots } from './agy.js';
 import { PiAdapter } from './pi.js';
+import { MuseAdapter } from './muse.js';
 import type { SessionPlatform } from './platform-facts.js';
 import { sessionStoreDir } from '../../locate.js';
 
 /** Builds a platform's adapter on its store, which follows the member's recorded `toolRoots` (`sessionStoreDir`). */
 export type AdapterFactory = (toolRoots?: LocalConfig['toolRoots']) => AgentAdapter;
 
-export const ADAPTER_REGISTRY: Record<string, AdapterFactory> = {
+/** Platform id → adapter factory. Open to any id so a test can register a stand-in platform. */
+export interface AdapterRegistry {
+  [platform: string]: AdapterFactory;
+}
+
+export const ADAPTER_REGISTRY: AdapterRegistry = {
   // Base platforms
   'claude-code': (toolRoots) => new ClaudeCodeAdapter('claude-code', sessionStoreDir('claude-code', toolRoots)),
   codex: (toolRoots) => new CodexAdapter('codex', sessionStoreDir('codex', toolRoots)),
@@ -38,6 +44,7 @@ export const ADAPTER_REGISTRY: Record<string, AdapterFactory> = {
   agy: (toolRoots) => new AgyAdapter(agyStoreRoots(sessionStoreDir('agy', toolRoots))),
   pi: (toolRoots) => new PiAdapter('pi', sessionStoreDir('pi', toolRoots), !process.env.PI_CODING_AGENT_SESSION_DIR),
   omp: (toolRoots) => new PiAdapter('omp', sessionStoreDir('omp', toolRoots)),
+  muse: (toolRoots) => new MuseAdapter(sessionStoreDir('muse', toolRoots)),
   // TeamAI variants (different path prefixes, identical format)
   'claude-internal': (toolRoots) => new ClaudeCodeAdapter('claude-internal', sessionStoreDir('claude-internal', toolRoots)),
   tclaude: (toolRoots) => new ClaudeCodeAdapter('tclaude', sessionStoreDir('tclaude', toolRoots)),
@@ -48,9 +55,11 @@ export const ADAPTER_REGISTRY: Record<string, AdapterFactory> = {
 
 export function getAdapter(platform: string, toolRoots?: LocalConfig['toolRoots']): AgentAdapter {
   const factory = ADAPTER_REGISTRY[platform];
+
   if (!factory) {
     throw new Error(`Unsupported platform: ${platform}. Registered: ${Object.keys(ADAPTER_REGISTRY).join(', ')}`);
   }
+
   return factory(toolRoots);
 }
 
@@ -60,24 +69,38 @@ export function listAvailablePlatforms(): string[] {
 
 export function listInstalledPlatforms(toolRoots?: LocalConfig['toolRoots'], projectPath = process.cwd()): string[] {
   const installed: string[] = [];
+
   for (const [platform, factory] of Object.entries(ADAPTER_REGISTRY)) {
     try {
       const adapter = factory(toolRoots);
+
       if (adapter.isReady(projectPath)) installed.push(platform);
     } catch {
       // skip
     }
   }
+
   return installed;
 }
 
 export { AgentAdapter, type SessionMeta } from './base.js';
+
 export { ClaudeCodeAdapter } from './claude-code.js';
+
 export { CodexAdapter } from './codex.js';
+
 export { CodeBuddyAdapter } from './codebuddy.js';
+
 export { CodeBuddyIdeAdapter } from './codebuddy-ide.js';
+
 export { WorkBuddyAdapter } from './workbuddy.js';
+
 export { CursorAdapter } from './cursor.js';
+
 export { OpencodeAdapter } from './opencode.js';
+
 export { AgyAdapter } from './agy.js';
+
 export { PiAdapter } from './pi.js';
+
+export { MuseAdapter } from './muse.js';

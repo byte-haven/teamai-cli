@@ -9,7 +9,7 @@ teamai dashboard
 teamai dashboard --port 8080
 ```
 
-Open `http://localhost:3721`. The sidebar is Overview, then three groups: Execution (Sessions, Tokens & Cost, Workflow Runs, Scorers, Benchmarks, Distribution), Context (Knowledge Base, Resources), and Improvement (Improvement Center). Sessions and trends are from this machine; the Knowledge Base and the Improvement Center read the team repo.
+Open `http://localhost:3721`. The sidebar is Overview, then three groups: Execution (Sessions, Tokens & Cost, Workflow Runs, Scorers, Benchmarks, Distribution), Context (Knowledge Base, Resources), and Improvement (Improvement Center, Self-improvement). Sessions and trends are from this machine; the Knowledge Base and the Improvement Center read the team repo.
 
 ## Improvement Center
 
@@ -61,7 +61,7 @@ The Workflow Runs page has three lists for the selected workspace. **Local runs*
 
 On the install that offered a run, the next step is `teamai workflow resume <run>` instead, which takes it back there. A local run that is offered, or that another install now holds, says so under its status. **A runner needs** (**Their machine needs** on a run that needs a person) lists the `requires.env` keys and prompt steps of the steps left: set those up on the runner, as [its job](workflow.md#take-offered-runs-from-ci) does. **Not on this machine** is what this machine lacks of them, as `teamai workflow resume` lists it as `cannot run here`. The status line counts the offered runs and the ones that need a person. The page claims nothing: the command runs a driver on the machine that takes the run.
 
-The page shows what a run record publishes, plus each step's live status and the options of a waiting HITL request. Inputs, `for_each` items, outputs, prompts, HITL messages, and local paths stay in the run file. Read a HITL question where the run's driver asks it. A run's details show what each pass delivered: the commits on its branch, the pull request delivered for it, and the learnings `teamai contribute` recorded inside its attempt. Each pass's scores show the label, and the stage that decided it when that was not the judge, such as `delivered: partial  Pull request CI`. The run's judge count leaves those labels out. The details of a [benchmark](benchmarks.md) run that ended show its results, usage and task × arm tables, as the CLI prints them.
+The page shows what a run record publishes, plus each step's live status and the options of a waiting HITL request. Inputs, `for_each` items, outputs, prompts, HITL messages, and local paths stay in the run file. Read a HITL question where the run's driver asks it. A run's details show what each pass delivered: the commits on its branch, the pull request delivered for it, and the learnings `teamai contribute` recorded inside its attempt. Each pass names its harness, such as `claude · claude-sonnet-5-5 · review step role · 3bb7751`. A pass whose harness differs from the previous pass of its step says what changed, such as `model changed: claude-sonnet-5-5 → claude-opus-5-5` under `review` pass 2. Each pass's scores show the label, and the stage that decided it when that was not the judge, such as `delivered: partial  Pull request CI`. The run's judge count leaves those labels out. The details of a [benchmark](benchmarks.md) run that ended show its results, usage and task × arm tables, as the CLI prints them.
 
 A waiting approve or choose request can be answered from the run's details. The answer goes through the same `respond` operation as the CLI, with channel `dashboard` and `agent: false`, so it can answer a required approval. A dashboard started inside an agent session records `agent: true`, as an answer from that shell would, and cannot answer a required approval. It carries the pass the page showed: if that request was answered or replaced in the meantime, the page shows the refusal and reloads. Another website cannot send an answer. A request without an `Origin` header, such as a plain `curl`, is refused too. This marks an answer as sent from a browser; it does not stop a local script that sets the header.
 
@@ -77,9 +77,12 @@ The Scorers page shows the pass rate of every [scorer](scorers.md) that has labe
 - A weekly trend. A week with no labels is drawn as a gap, not 0%.
 - **Labels by value**: how many labels of the measurement stored each value, with the score it stood for, highest score first. The counts add up to the label count, so a scorer with more than two values keeps what told its failures apart, and precision or recall can be read from them. Values are shown as the labels stored them.
 - Pass or fail as each label stored it. Changing a scorer's `passingScore` does not change past results.
-- **Group by** tool, model, team revision, agent definition, the role, project or tag the team assets were delivered for, fingerprint, a team skill the work used, or what decided a workflow label. A label that lists two skills counts under both. Model groups keep a model the tool reported apart from one that was only requested. A label that did not record that part is `Not recorded`. A workflow label is grouped by the agent of the pass it judged, read from the run's record. A run recorded before agents were observed gives only its definition.
+- **Group by** tool, model, team revision, agent definition, the role, project or tag the team assets were delivered for, fingerprint, a team skill the work used, or what decided a workflow label. A label that lists two skills counts under both. Model groups keep a model the tool reported apart from one that was only requested. A label that did not record that part is `Not recorded`. A label is grouped by the [`agent` it records](scorers.md#the-harness-a-label-judged). The role is the step's own role when the pass ran with one, else the member's. A workflow label written before labels carried `agent` is grouped by the agent of the pass it judged, read from the run's record. A run recorded before agents were observed gives only its definition.
 - **Split at team commit.** Give a commit of the team repo. A label is after it when its team revision contains the commit, checked with `git merge-base --is-ancestor` in this machine's team clone. A label with no team revision, or one this clone does not have, is `Not recorded`. The split also applies inside each group, so you can compare the sessions that loaded a skill before and after the commit that changed it.
-- **Failing labels**, newest first: author, scored time, platform and the skills used, and for a workflow measurement the stage that decided each. The page lists 25 at a time, up to 1,000; **Show more** lists the next ones. Select a group to list only its failing labels. A session pushed to the team archive shows `teamai session resume <name> --platform <platform>`. A workflow label opens its run.
+- **Failing labels**, newest first: author, scored time, the harness it judged (tool, model, effort, role and short team revision, or `Harness not recorded`), platform, the skills used, **Regression** (the regression task that names the failure, or whether one can start from it), **Learnings** (the learnings that name the session), and for a workflow measurement the stage that decided each. The page lists 25 at a time, up to 1,000; **Show more** lists the next ones. Select a group to list only its failing labels. A session pushed to the team archive shows `teamai session resume <name> --platform <platform>`. A workflow label opens its run.
+- **Failures by harness**, with a group selected: its failing labels counted by harness, the most first, so you see whether one harness causes them. Grouped by Tool with `claude` selected, two failing labels read `1 failing claude · claude-sonnet-5-5 · spec step role · 3bb7751` and `1 failing claude · claude-sonnet-5-5 · frontend member role · 3bb7751`. Select a short team revision to split at that commit.
+- **First failed at**, with a group selected, when its labels turned clearly: `First failed at team revision bbbbbbb · last passed on aaaaaaa`. It shows only when, in the order they were scored, the group's labels passed up to one point and failed from then on, on team revisions none of the passing labels ran on. Select the revision to split there.
+- Grouped by Role, a role that a benchmark arm ran with links to it: `review step · Benchmark arms: review-sql · review ↗` opens Benchmarks on `review-sql`'s Arms with `review` marked. The arms are those of the Benchmarks page's window.
 - **What decided these labels**, for a workflow measurement whose labels recorded it. A [delivered pull request](scorers.md#score-what-a-run-delivered) is decided by the first stage that fails it, and the judge reads only work that passed every stage:
 
   ```text
@@ -123,6 +126,53 @@ Labels from benchmark runs are left out. The page reads labels and recorded conf
 
 Labels from sessions and workflow runs show how the tools did on the work that came along. To compare tools, models or team assets on the same tasks, run a benchmark.
 
+## Self-improvement
+
+The Self-improvement page follows [`teamai self-improvement run`](self-improvement.md) from a scorer's failing labels to the change that fixes them, its proof on the regression suite, and the pass rate after it lands. It reads the team clone, `teamai-reports` and origin's `teamai/self-improvement/*` branches. It runs nothing.
+
+```text
+Runs in CI · Last run 11/2/2026 07:29 · succeeded
+
+10 Failing labels › 3 Regression tasks › 1 Proposed › 2 Proven › 2 Landed › 2 Better after
+
+Landed 2                 Pull requests merged 2 / 3 · 67%     Failures with a regression task 3 / 10   Ready to run 1 / 2
+Pass rate after them     1 closed without merging · 1 open    4 can become a task                      scorers with enough failures
++14 pts on average
+
+Changes  All 4 | Proposed 1 | Landed 2 | Closed 1
+CHANGE                                             SCORER          ASSETS                           PROOF ON THE REGRESSION SUITE   PASS RATE BEFORE → AFTER   WHEN                       OPEN
+Proposed  [teamai] Add skills/code-review/SKILL.md review-quality  prompts/review skills/code-review claude 3/5 → 5/5 +40 pts        Measured once it lands     11/2/2026 · Opened         Pull request
+          and 3 more files · 2 regression tasks                                                     codex  2/5 → 4/5 +40 pts
+Landed    Reviewer agent: read tests before the code   review-quality  agents/reviewer                  claude 2/3 → 3/3 +33 pts        53% → 62% +8 pts           10/24/2026                 a16e6e2
+          (#44) · 1 regression task                                    rules/review-checklist
+Closed    Review skill: ask for tests first            review-quality  —                                —                               Never landed               10/16/2026 · Closed        Pull request
+                                                                                                                                                                without merging
+Landed    Review skill: check every early return       review-quality  skills/code-review               Not run yet                     44% → 63% +19 pts          10/12/2026                 415b103
+          (#41) · 2 regression tasks
+```
+
+| Part | Where it comes from |
+| --- | --- |
+| Proposed | A `teamai/self-improvement/<scorer>` branch on origin that the default branch does not contain. **Open** links its pull request when the host answers, otherwise names the branch. **When** is when the pull request opened, or the branch's last commit. |
+| Landed | A commit on the default branch in the last 180 days that adds a regression task whose source is a failing label. |
+| Closed | A pull request from a `teamai/self-improvement/<scorer>` branch that the host closed without merging: a change the team turned down. |
+| Pull requests merged | Of the requests from every scorer's branch that ended, how many the host merged. GitHub, GitLab, TGit and GitCode answer when this machine can sign in to them. Another host, or one that does not answer, shows **Open proposals** instead. |
+| Assets | The files the change adds or edits, by top directory and name. Regression tasks are counted, not listed. |
+| Proof | The newest benchmark run whose `pulled` arms ran the change and its regression tasks: each tool's pass rate on `main`, then on the change. A squash- or rebase-merged pull request keeps the run of the head the host merged, which GitHub and GitLab report. The run opens from the date under it. |
+| Pass rate before → after | The scorer's default measurement split at the change's commit, as **Split at team commit** on the Scorers page does, over 180 days. |
+
+**Scorers in the loop** shows, for each scorer with labels in the last 30 days, what a run would start from now:
+
+```text
+SCORER          PASS RATE, 30 DAYS  FAILURES                                      NEXT RUN                                                                      CHANGES
+review-quality  61% · 23 labels     3 can become a task · 3 covered               teamai self-improvement run review-quality --tools default=claude --sandbox  1 open · 2 merged · 1 closed
+                                    Not usable: 1 uncommitted changes ·
+                                    1 start not recorded · 1 commit not in this checkout
+test-quality    80% · 5 labels      1 can become a task · 0 covered               Waiting for a second failure a task can start from                            0 open · 0 merged · 0 closed
+```
+
+A scorer is ready when the `if` of the workflow's `improve` step holds for what `digest --json --scorer` prints: by default two failures a task can start from, or one more for a proposal already on origin. **Setup** checks the rest: the workflow in effect (the default, or the team's `workflows/teamai-self-improvement.yaml`), a scheduled job that runs `teamai self-improvement run` and a pull request job that runs `teamai benchmark run`, in `.github/workflows/` or `.gitlab-ci.yml`, and the regression suite with its tasks. **Recent runs** lists the last ten runs of the workflow. Click a scorer to open it on the Scorers page.
+
 ## Benchmarks
 
 The Benchmarks page shows every ended [benchmark](benchmarks.md) run of the selected workspace: the runs on this machine and the run records on `teamai-reports`, over 30, 90 or 365 days. Pick a suite in **Suites**. Each question below names the panel that answers it, with what that panel showed for a team that ran `fix-auth` every week and `migrate-db` on three Claude models:
@@ -141,20 +191,21 @@ The panels above are the **Arms** tab. Two more tabs answer what changed between
 
 | Question | Tab and panel | What it showed |
 |---|---|---|
-| How much do our team assets help on onboarding docs? | **Compare**, by **Team assets** | `pulled team against no team assets +41 pp · 95% +16 pp to +59 pp` on claude, over 27 paired trials, and `−60%` cost per passed trial. |
+| How much do our team assets help on onboarding docs? | **Compare**, by **Team assets** | `no team assets → pulled team +41 pp · 95% +16 pp to +59 pp` on claude, over 27 paired trials, and `−60%` cost per passed trial. |
 | Do they help codex as much? | **Difference per pair of arms** | codex gains +15 pp, but its interval crosses zero: these runs do not tell its two arms apart. |
 | Which task do the assets fix? | **Each task** | `oncall-runbook` goes from 1/9 to 7/9 with the assets; `first-pr-guide` barely moves. |
 | Did the auth-tokens skill help claude on `fix-auth`? | **Team changes**, on `claude · claude-opus-5-5` | 67%, 62%, 70% over three team revisions, in commit order, none told apart from the one before it. Click `67ee2ce · Add the auth-tokens skill and a security reviewer`: it changed three files, and `session-fixation` went from 1/12 to 3/12. |
 | Did a tool update move the numbers? | **Arms**, **Pass rate per run** | A dashed `Tool updated · claude 2.4.0` line marks the first run on the new version. |
 
-**Compare** lists each two arms of the suite's current version that differ only in their team assets, tool, model or workflow, and pairs their trials by run, task and repetition. **Team changes** follows one tool, model and workflow across the team revisions it ran on with the pulled assets or a ref, and names each revision from this machine's team clone, with the files outside `benchmarks/` it changed since the one before it.
+**Compare** lists each two arms of the suite's current version that differ only in their team assets, tool, model, workflow or role, and pairs their trials by run, task and repetition. **Team changes** follows one tool, model and workflow across the team revisions it ran on with the pulled assets or a ref, and names each revision from this machine's team clone, with the files outside `benchmarks/` it changed since the one before it.
 
 How the numbers are counted:
 
 - A pass rate is passed trials over planned trials, as the run's own table prints it.
 - The pooled numbers, the task tables and the leader count only the runs of the suite's current version: the suite files of its newest run. **Pass rate per run** also draws the older runs, after a dashed `Suite changed` line.
-- An arm is its name, tool, model, effort and team assets. When one of them changed, the older runs are a separate line, marked `earlier configuration`.
-- **Pass rate by arm** also counts the arm's deviations and trials not verified over those runs, as each run's table counts them. A deviation is a trial whose prompt ran on another tool, model or team revision than its arm's.
+- An arm is its name, tool, model, effort, team assets, workflow and role. Each arm with a role shows it under its name, such as `review role`. When one of them changed, the older runs are a separate line, marked `earlier configuration`.
+- Each arm with a role also shows the role's pass rate in production: the Scorers labels whose role is the same, in the Scorers page's window and measurement, with their 95% interval and whether the role ran as a workflow step's own (`step`), the member's (`member`) or `both`, as By Role says. Beside `review` at 2/2 it reads `In production: 100% 1/1 · 95% 21%–100% · not separated · step · review-quality · 30 days Scorers ↗`. `not separated`, and a rate not in bold, mean that interval overlaps the arm's: these labels do not tell production apart from the benchmark. **Scorers ↗** opens Scorers grouped by Role on `review`. A role with no labels says `no labels for this role`.
+- **Pass rate by arm** also counts the arm's deviations and trials not verified over those runs, as each run's table counts them. A deviation is a trial whose prompt ran on another tool, model, team revision or role than its arm's.
 - The interval is a 95% Wilson score interval. Two arms whose intervals overlap are not told apart by these runs.
 - A difference in **Compare** is over paired trials, with a 95% interval for paired proportions (Newcombe). One whose interval crosses zero is `not separated`.
 - Usage is the median over the trials whose tool reported it. Cost is per trial.

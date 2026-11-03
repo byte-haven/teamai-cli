@@ -87,12 +87,14 @@ export type JudgeLaunch = z.infer<typeof JudgeLaunchSchema>;
 
 /**
  * Where one launch of a fake tool ran: when it started, in ms since the epoch, which tool, the `--model` and the effort it was launched with (null without one), its cwd,
- * that cwd's own `.git`, its HEAD and its remotes, every file in it outside `.git`, its AGENTS.md and CLAUDE.md, and the
- * team instructions pull wrote for Claude, .claude/rules/teamai-context.md (null when missing).
+ * that cwd's own `.git`, its HEAD and its remotes, every file in it outside `.git`, its AGENTS.md and CLAUDE.md, the
+ * team instructions pull wrote for Claude, .claude/rules/teamai-context.md, and Claude's local project settings, where its project hooks go,
+ * .claude/settings.local.json (null when missing).
  */
 const ToolLaunchSchema = z.object({
   at: z.number(), tool: z.string(), model: z.string().nullable(), effort: z.string().nullable(), cwd: z.string(), ownGit: z.boolean(), head: z.string(), remotes: z.string(),
   paths: z.array(z.string()), agentFiles: z.object({ 'AGENTS.md': z.string().nullable(), 'CLAUDE.md': z.string().nullable() }), teamContext: z.string().nullable(),
+  claudeSettings: z.string().nullable(),
 });
 export type ToolLaunch = z.infer<typeof ToolLaunchSchema>;
 
@@ -125,6 +127,8 @@ export interface BenchmarkFixture {
   /** The project commit the task starts from. */
   startingCommit: string;
   teamai(args: string[]): Promise<CliResult>;
+  /** The workspace's data home, which holds its runs and the pull/push lock. */
+  dataHome(): string;
   /** The run file of `run`, as JSON. */
   runFile(run: string): unknown;
   /** Commits `files` to the team origin's main branch, as another member's push would; a null file or directory is deleted. */
@@ -447,12 +451,15 @@ const launchedWith = process.argv.includes('--model') ? process.argv[process.arg
 const codexEffort = process.argv.find((arg) => arg.startsWith('model_reasoning_effort='));
 const effort = process.argv.includes('--effort') ? process.argv[process.argv.indexOf('--effort') + 1] : codexEffort ? codexEffort.slice('model_reasoning_effort='.length) : null;
 const hooked = { ...process.env, HOME: ${JSON.stringify(hookHome)} };
+// A worktree copy is on its branch, which the probe leaves it on again; a clone is at a detached HEAD.
+const onBranch = spawnSync('git', ['symbolic-ref', '-q', '--short', 'HEAD'], { encoding: 'utf8' }).stdout.trim();
 spawnSync('git', ['checkout', '-q', '-b', 'hook-probe'], { env: hooked });
-spawnSync('git', ['checkout', '-q', '--detach', head], { env: hooked });
+spawnSync('git', onBranch ? ['checkout', '-q', onBranch] : ['checkout', '-q', '--detach', head], { env: hooked });
 spawnSync('git', ['branch', '-q', '-D', 'hook-probe']);
 fs.appendFileSync(${JSON.stringify(toolLog)}, JSON.stringify({
   at: Date.now(), tool: ${JSON.stringify(tool)}, model: launchedWith, effort, cwd: process.cwd(), ownGit: fs.statSync('.git').isDirectory(), head, remotes: git('remote'),
   paths: files('.'), agentFiles: { 'AGENTS.md': read('AGENTS.md'), 'CLAUDE.md': read('CLAUDE.md') }, teamContext: read('.claude/rules/teamai-context.md'),
+  claudeSettings: read('.claude/settings.local.json'),
 }) + '\\n');
 ${options.printsEnv ? `fs.writeFileSync(${JSON.stringify(path.join(root, 'tool.env'))}, execFileSync('sh', ['-c', 'env'], { encoding: 'utf8' }));` : ''}
 ${options.firstLaunch ? firstLaunch[options.firstLaunch] : ''}
@@ -514,7 +521,7 @@ process.stdout.write(JSON.stringify({ type: 'result', session_id: 'fake-session'
   fs.writeFileSync(configPath, YAML.stringify({ ...parsed, workflows: { ...parsed.workflows, sandbox: options.sandbox, ...(options.maxParallel !== undefined ? { max_parallel: options.maxParallel } : {}) } }));
 
   return {
-    root, home, work, bin, env, teamOrigin, productOrigin, tmp, teamClone: parsed.repo.localPath, startingCommit, teamai,
+    root, home, work, bin, env, teamOrigin, productOrigin, tmp, teamClone: parsed.repo.localPath, startingCommit, teamai, dataHome,
     runFile: (run) => {
       const value: unknown = JSON.parse(fs.readFileSync(path.join(dataHome(), 'workflows', 'runs', `${run}.json`), 'utf8'));
       return value;
@@ -618,7 +625,7 @@ export async function frozenBenchmark(config: LocalConfig, files: BenchmarkSuite
   const { suite } = parsed;
   // Every team an arm names resolves to RUN_TEAM, as start would resolve it in a team repo at that revision.
   const resolved = (team: TeamChoice): ArmTeam => (team.kind === 'none' ? team : { ...team, revision: RUN_TEAM });
-  const [first, ...rest] = suite.arms.map((arm) => ({ name: arm.name, tool: arm.tool, ...(arm.model ? { model: arm.model } : {}), source: 'team' as const, team: resolved(arm.team) }));
+  const [first, ...rest] = suite.arms.map((arm) => ({ name: arm.name, tool: arm.tool, ...(arm.model ? { model: arm.model } : {}), source: 'team' as const, team: resolved(arm.team), ...(arm.role ? { role: arm.role } : {}) }));
   const committed = await commitCheckFiles(commitCacheOf(config, suite.repo), suite);
   if (!committed.ok) return error('check_files_unwritable', committed.failed);
   const plan = freezePlan({ committed: committed.suite, baselineTeamRevision: RUN_TEAM, selection: { additionalRoles: [], projects: [], excludedSkills: [] }, arms: [first, ...rest], scorers: {} });

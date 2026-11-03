@@ -82,6 +82,7 @@ export interface WorkflowStep {
    */
   workflow?: string | InlineWorkflow | WorkflowFrom;
   /** Values for the inputs of the workflow this step runs, as written; every string inside follows the template rules. */
+  // oxlint-disable-next-line teamai/no-unsafe-dictionary-type -- YAML toJSON can hold values JSON cannot, such as the Uint8Array a !!binary tag decodes to; the inputs check at start types them
   with?: Record<string, unknown>;
   /** Name in `ends` this step finishes the workflow with when it succeeds. A step with no action only ends the workflow and is never leased. */
   end?: string;
@@ -96,6 +97,14 @@ export interface WorkflowStep {
    * A prompt that omits it continues an enclosing `new`, `continue` or clone copy, or stays read-only.
    */
   workspace?: StepWorkspace;
+  /**
+   * The team role from `manifest/roles.yaml` the copy this step runs in gets: the role's skills, rules, agents and other
+   * knowledge, with the member's hooks, MCP, env and models. On a step that opens a copy, every step continuing that
+   * copy runs with it; on a `workflow` step, it is the role of each step inside that names none (`resolvedRoleOf`).
+   * Where an item is bound it may be a template of it, such as `{{ item.role }}`, which each item's lease renders. Kept
+   * as written, as run files and the cache store it; read it through `roleLevelOf`, which tells an id from a template.
+   */
+  role?: string;
   /** Opens a review request after the branch's work succeeds. TeamAI never merges it. */
   deliver?: 'pr';
   /** A session this step resumes. `continue` uses this step's previous pass. `from` names another step. */
@@ -163,13 +172,21 @@ export interface StepLoop {
 }
 
 /**
- * Where a step runs: in the checkout as it is, in a new copy, in the copy an enclosing step opened, or in a fresh clone
- * teamai prepares. A driver lists the ones it provides in `can.workspace`.
+ * Where a step runs: in the checkout as it is, in a new copy, in the copy an enclosing step opened, in a fresh clone
+ * teamai prepares, or in a fresh clone of the team repo. A driver lists the ones it provides in `can.workspace`.
  */
-export const WORKSPACE_MODES = ['read-only', 'new', 'continue', 'clone'] as const;
+export const WORKSPACE_MODES = ['read-only', 'new', 'continue', 'clone', 'team'] as const;
 
-/** A step's `workspace` as written: a mode, or the clone it opens. */
-export type StepWorkspace = Exclude<typeof WORKSPACE_MODES[number], 'clone'> | { clone: ClonePlace };
+/**
+ * The team repo branch a step commits to, `{ team: { branch } }`: a template that reads only `inputs`, so every run
+ * with the same inputs goes on with the same branch and its one pull request. Without `branch`, the run's own.
+ */
+export interface TeamPlace {
+  branch?: string;
+}
+
+/** A step's `workspace` as written: a mode, the clone it opens, or the team repo branch it commits to. */
+export type StepWorkspace = Exclude<typeof WORKSPACE_MODES[number], 'clone' | 'team'> | { clone: ClonePlace } | { team: TeamPlace };
 
 /** The keys that give a step its action, as YAML writes them, each with the definition field it fills. */
 export const STEP_ACTIONS = { command: 'command', prompt: 'prompt', prompt_file: 'promptFile', workflow: 'workflow' } as const satisfies Record<string, keyof WorkflowStep>;
@@ -195,7 +212,9 @@ export type StepWorkflow =
 /** The workflow `step` runs, as its `workflow` names it, or undefined for a step that runs none. Every reader of `workflow` goes through here. */
 export function stepWorkflow({ workflow }: Pick<WorkflowStep, 'workflow'>): StepWorkflow | undefined {
   if (workflow === undefined) return undefined;
-  if (typeof workflow === 'string') return { kind: 'named', name: workflow };
+
+  if (!(workflow instanceof Object)) return { kind: 'named', name: workflow };
+
   return 'from' in workflow ? { kind: 'from', step: workflow.from } : { kind: 'inline', workflow };
 }
 
@@ -213,6 +232,7 @@ export function workflowRunBy(
   run: Pick<RunState, 'workflows' | 'admitted'>, step: Pick<WorkflowStep, 'workflow'>, prefix: string,
 ): WorkflowDefinition | InlineWorkflow | undefined {
   const runs = stepWorkflow(step);
+
   switch (runs?.kind) {
     case undefined:
       return undefined;
@@ -224,6 +244,7 @@ export function workflowRunBy(
       return run.admitted?.[`${prefix}${runs.step}`]?.definition;
     default: {
       const unhandled: never = runs;
+
       return unhandled;
     }
   }
@@ -240,6 +261,7 @@ export interface InlineWorkflow {
   steps: WorkflowStep[];
 }
 
+
 /** Values a workflow file sets for its steps. */
 export interface WorkflowDefaults {
   /** The model of a prompt step whose step and definition choose none, as written. */
@@ -248,6 +270,8 @@ export interface WorkflowDefaults {
   scorers?: { batch: boolean };
   /** Requirements as if written on every step of the file. */
   requires?: Requirements;
+  /** The role of a step of the file that names none and runs inside no `workflow` step that names one. */
+  role?: string;
 }
 
 /** `scorers: [a, b]`, or `scorers: { names: [a, b], batch: true }`. Each name is a file in `scorers/`. */
@@ -263,6 +287,7 @@ export interface StepScorers {
 
 /** Whether an agent session may start a workflow: on its own (`allow`), after the person's yes (`ask`), or never (`deny`). */
 export const INVOKE_VALUES = ['allow', 'ask', 'deny'] as const;
+
 export type Invoke = typeof INVOKE_VALUES[number];
 
 export interface WorkflowDefinition {
@@ -316,18 +341,22 @@ export interface WorkflowDiagnostic {
    *   for the same reason, the kept copy would take a branch that can never match.
    * `bad_loop`: a `loop`, `break` or `for_each` pull rejects; the kept copy would run once the steps the author wrote
    *   to repeat or to run per item, or run on past the point the author wrote to stop at.
-   * `bad_session`: a `session.from` pull rejects; the kept copy would resume a step the author did not name.
+   * `bad_session`: a `session.from` pull rejects, one naming a step that runs with another role included; the kept copy
+   *   would resume a step the author did not name, or a session with the knowledge of another role.
    * `bad_workspace`: `workspace` is not read-only, new, or continue; the kept copy would run the step in the wrong place.
+   * `bad_role`: a step or `defaults` `role` pull rejects; the kept copy would run the step with the knowledge of a role
+   *   the author did not name, or without the one the author named.
    * `bad_delivery`: delivery is not PR creation on a writable branch; the kept copy would apply a different policy.
    * `bad_invoke`, `bad_alias`: the kept copy would let agents start the workflow, or start it by a name, the author
    *   changed.
    * `alias_conflict`: another workflow has the same alias, or takes it as its name. The workflow is cached and starts by
    *   name; only the alias starts nothing.
    */
-  code?: 'unknown_key' | 'missing_needs' | 'false_if' | 'bad_template' | 'dotted_name' | 'undeclared_output' | 'undeclared_end' | 'bad_loop' | 'bad_session' | 'bad_workspace' | 'workflow_namespace_conflict' | 'prompt_namespace_conflict' | 'benchmark_namespace_conflict' | 'bad_delivery' | 'bad_invoke' | 'bad_alias' | 'alias_conflict';
+  code?: 'unknown_key' | 'missing_needs' | 'false_if' | 'bad_template' | 'dotted_name' | 'undeclared_output' | 'undeclared_end' | 'bad_loop' | 'bad_session' | 'bad_workspace' | 'bad_role' | 'workflow_namespace_conflict' | 'prompt_namespace_conflict' | 'benchmark_namespace_conflict' | 'bad_delivery' | 'bad_invoke' | 'bad_alias' | 'alias_conflict';
 }
 
 export type StepOutcome = 'success' | 'failed' | 'released';
+
 export type RunStatus = 'running' | 'succeeded' | 'failed' | 'cancelled';
 
 export interface StepLease {
@@ -384,6 +413,7 @@ export interface RunState {
   /** Why the run failed when no end says it, such as `loop_exhausted` on a looping top-level workflow. */
   failure?: WorkflowFailure;
   /** The validated `--inputs`, stored when the workflow declares inputs. */
+  // oxlint-disable-next-line teamai/no-unsafe-dictionary-type -- engine.ts and handoff.ts write the inputs they checked as Record<string, unknown>
   inputs?: Record<string, unknown>;
   /** The alias that started the workflow when the run started: the name people use for it. Absent when it had none, or its alias started another workflow. */
   alias?: string;
@@ -441,9 +471,10 @@ export interface RunState {
    * `used` is set once a step ran in the copy: a report on a lease of it was accepted, neither `released` nor a setup
    * failure. Only a lease on an unused copy carries setup, and only an unused copy's owner gives it up when it hands its
    * lease back. `used` is local run state only. `kind: clone` is a clone a step opened, which teamai prepared on its
-   * owner's machine: it is never pushed.
+   * owner's machine: it is never pushed. `kind: team` is a branch of the team repo, and `base` the commit of the team
+   * repo's default branch its last step started from, which a pull request from it is compared with.
    */
-  copies?: Record<string, { owner?: DriverIdentity; commit?: string; from?: string; used?: true; kind?: 'clone' }>;
+  copies?: Record<string, { owner?: DriverIdentity; commit?: string; from?: string; used?: true } & ({ kind?: 'clone' } | { kind: 'team'; base?: string })>;
   /**
    * The pull requests delivered on this run, once each, in the order they first appeared. Append-only: a receipt says a
    * request was opened, never that it is still open, so whether a delivery reuses one is its host's lookup to say.
@@ -475,6 +506,7 @@ export interface RunState {
  * the output field that held the workflow; and the workflow that field defines, which a `from` step runs.
  */
 export interface AdmittedWorkflow {
+  // oxlint-disable-next-line teamai/no-unsafe-dictionary-type -- the output as the producer's report held it, kept and hashed as is; admission parses only the field it reads
   output: Record<string, unknown>;
   hash: string;
   field: string;
@@ -512,7 +544,9 @@ export type WorkflowSource = 'team' | 'default';
 export type ResolvedWorkflow = CachedWorkflow & { source: WorkflowSource };
 
 export type WorkflowEnvelope =
+  // oxlint-disable-next-line teamai/no-unsafe-dictionary-type -- engine.ts ok() and the session-flow commands put typed records here, which are not JsonValue
   | { data: Record<string, unknown> }
+  // oxlint-disable-next-line teamai/no-unsafe-dictionary-type -- scoring and engine label records carry typed fields the error renders as JSON
   | { error: { code: string; message: string; labels?: Array<Record<string, unknown>> } };
 
 export function isWorkflowError(

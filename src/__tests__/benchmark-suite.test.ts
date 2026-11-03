@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { LocalConfig } from '../types.js';
-import { loadCachedSuite, syncTeamDefinitions } from '../benchmark/suite-cache.js';
+import { loadCachedSuite, suiteDirectories, syncTeamDefinitions } from '../benchmark/suite-cache.js';
 import { formatUnknownScorer } from '../workflow/cache.js';
 import { parseSuite, type SuiteFile } from '../benchmark/suite.js';
 
@@ -55,6 +55,9 @@ function suiteFile(relativePath: string, text: string, mode: SuiteFile['mode'] =
   return { relativePath: `benchmarks/fix/${relativePath}`, base64: Buffer.from(text).toString('base64'), mode };
 }
 
+
+const SOURCE_HELP = 'source names where the task came from: a session, { platform, sessionId }, or a workflow pass, { runId, step, pass }';
+
 describe('parseSuite', () => {
   it('accepts a suite whose arms each change one key', () => {
     const parsed = parse(suiteText({ defaults: '{ tool: claude, model: strong }', arms: '[{ name: baseline }, { name: codex, tool: codex }, { name: fast, model: fast }]' }));
@@ -88,6 +91,31 @@ describe('parseSuite', () => {
     ]);
   });
 
+  it('crosses each tool with each role into one arm, named after both', () => {
+    const parsed = parse(suiteText({ arms: '', matrix: '{ tool: [claude, codex], role: [frontend, review] }' }));
+
+    expect(parsed).toMatchObject({ ok: true, diagnostics: [] });
+    expect(parsed.ok && parsed.suite.arms.map(({ name, tool, role }) => ({ name, tool, role }))).toEqual([
+      { name: 'claude-frontend', tool: 'claude', role: 'frontend' },
+      { name: 'claude-review', tool: 'claude', role: 'review' },
+      { name: 'codex-frontend', tool: 'codex', role: 'frontend' },
+      { name: 'codex-review', tool: 'codex', role: 'review' },
+    ]);
+  });
+
+  it.each([
+    ['an arm with a role and no team', suiteText({ defaults: '{ tool: claude, role: review }', arms: '[{ name: baseline }, { name: bare, team: none }]' }), 'arms.1',
+      'arm "bare" has role review and team none; a role selects team assets, so an arm with a role needs a team; remove role, or give the arm another team'],
+    ['a matrix that crosses a role with no team', suiteText({ arms: '', matrix: '{ role: [frontend, review], team: [pulled, none] }' }), 'matrix',
+      'the matrix makes arm "none-frontend", with role frontend and team none; a role selects team assets, so an arm with a role needs a team; remove role, or give the arm another team'],
+    ['a role that is not an id', suiteText({ arms: '[{ name: baseline }, { name: review, role: "re view" }]' }), 'arms.1.role', 'must be the id of a role in manifest/roles.yaml, such as review'],
+  ])('reports %s at its suite file', (_rule, suite, field, message) => {
+    const parsed = parse(suite);
+
+    expect(parsed.ok).toBe(false);
+    expect(parsed.diagnostics).toEqual([expect.objectContaining({ file: 'benchmarks/fix/suite.yaml', field, message })]);
+  });
+
   it('reads an arm\'s team as the pulled revision, none, a ref of the team repo, or the pulled revision without some paths, sorted', () => {
     const parsed = parse(suiteText({ arms: '[{ name: team }, { name: bare, team: none }, { name: main, team: main }, { name: no-auth, team: { without: [skills/release, rules/commits.md, skills/dev/deploy, CLAUDE.md] } }]' }));
 
@@ -109,7 +137,7 @@ describe('parseSuite', () => {
   it.each([
     ['a suite with both arms and matrix', suiteText({ matrix: '{ tool: [claude, codex] }' }), '(root)', 'a suite has exactly one of arms and matrix'],
     ['a suite with neither arms nor matrix', suiteText({ arms: '' }), '(root)', 'a suite has exactly one of arms and matrix'],
-    ['a matrix that varies nothing', suiteText({ arms: '', matrix: '{ tool: [claude] }' }), 'matrix', 'the matrix varies no key; list two values or more under tool, model, team or workflow'],
+    ['a matrix that varies nothing', suiteText({ arms: '', matrix: '{ tool: [claude] }' }), 'matrix', 'the matrix varies no key; list two values or more under tool, model, team, workflow or role'],
     ['a matrix of 16 arms', suiteText({ arms: '', matrix: '{ tool: [a, b, c, d], model: [e, f, g, h] }' }), 'matrix', 'the matrix makes 16 arms; a suite has 1 to 12'],
     ['a matrix that names two arms alike', suiteText({ arms: '', matrix: '{ model: [sonnet.5, sonnet-5] }' }), 'matrix', 'the matrix names two arms "sonnet-5"; list values whose names differ'],
     ['an arm that changes tool and team', suiteText({ arms: '[{ name: baseline }, { name: codex, tool: codex, team: none }]' }), 'arms.1', 'arm "codex" changes tool and team; an arm changes at most one of the defaults keys'],
@@ -157,6 +185,8 @@ describe('parseSuite', () => {
     ['a short startingCommit', taskText({ startingCommit: 'abc1234' }), 'startingCommit', 'must be a full 40-character commit'],
     ['a short solutionCommit', taskText({ solutionCommit: '9a1d4e7' }), 'solutionCommit', 'must be a full 40-character commit'],
     ['a commit in source, which only says where the task came from', taskText({ source: `{ platform: claude-code, sessionId: s1, fix: ${'b'.repeat(40)} }` }), 'source', 'Unrecognized key: "fix"'],
+    ['a source that mixes a session and a workflow pass', taskText({ source: '{ platform: claude-code, sessionId: s1, runId: r0123456789abcdef, step: review, pass: 1 }' }), 'source', SOURCE_HELP],
+    ['a workflow pass source with no pass number', taskText({ source: '{ runId: r0123456789abcdef, step: review }' }), 'source', SOURCE_HELP],
     ['check.add without solutionCommit', taskText({ check: "{ run: node test.js, protect: ['test/**'], add: [test/startup.test.js] }" }), 'check.add', 'check.add writes its files from solutionCommit; add solutionCommit, the full commit with the solution that brought them'],
     ['check.add outside protect', taskText({ check: "{ run: node test.js, protect: ['test/**'], add: [lib/startup.test.js] }", solutionCommit: 'b'.repeat(40) }), 'check.add.0', 'check.add "lib/startup.test.js" is not under check.protect, so the agent could supply it; add a protect path that covers it'],
     ['a glob in check.add', taskText({ check: "{ run: node test.js, protect: ['test/**'], add: ['test/*.js'] }", solutionCommit: 'b'.repeat(40) }), 'check.add.0', 'must name one file, without glob characters'],
@@ -172,6 +202,12 @@ describe('parseSuite', () => {
 
     expect(parsed).toMatchObject({ ok: true, suite: { tasks: [{ id: 'fix' }] } });
     expect(parsed.diagnostics).toEqual([expect.objectContaining({ file: 'benchmarks/fix/tasks/bad.yaml', field, message })]);
+  });
+
+  it('keeps the workflow pass a regression task came from as its source', () => {
+    const parsed = parse(suiteText(), { fix: taskText({ source: '{ runId: r0123456789abcdef, step: review, pass: 2 }' }) });
+
+    expect(parsed).toMatchObject({ ok: true, diagnostics: [], suite: { tasks: [{ id: 'fix', source: { runId: 'r0123456789abcdef', step: 'review', pass: 2 } }] } });
   });
 
   it('keeps the solutionCommit a task names, and the session it came from as its source', () => {
@@ -333,6 +369,18 @@ describe('suite sync', () => {
     expect((await loadCachedSuite(dev, 'dev-fix'))?.relativePath).toBe('benchmarks/dev/dev-fix/suite.yaml');
     expect(await loadCachedSuite(ops, 'dev-fix')).toBeNull();
     expect((await loadCachedSuite(ops, 'fix'))?.relativePath).toBe('benchmarks/fix/suite.yaml');
+  });
+
+  it('answers every suite pull reads for anyone, whatever the member\'s role, and no directory nested in an undeclared one', async () => {
+    const config = team({
+      'manifest/roles.yaml': ROLES,
+      ...suiteAt('fix', 'fix'),
+      ...suiteAt('dev/fix', 'fix'),
+      ...suiteAt('ops/fix', 'fix'),
+      ...suiteAt('web/regressions', 'regressions'),
+    });
+
+    expect((await suiteDirectories({ ...config, primaryRole: 'dev' })).sort()).toEqual(['benchmarks/dev/fix', 'benchmarks/fix', 'benchmarks/ops/fix']);
   });
 
   it('names each scorer a suite lists that this member receives no valid scorer of', async () => {
