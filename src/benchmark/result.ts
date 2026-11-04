@@ -1,26 +1,28 @@
 /**
  * How a trial's steps become its result, and the benchmark record. Pure over an ended run: the step states
- * the engine keeps, with the result each check step output, the frozen plan, and the judge verdicts the run froze when
- * it ended (`run.verdicts`). It classifies nothing: `teamai benchmark check` did that once, when the check ran.
+ * the engine keeps, with the result each check step output, the frozen plan, and the verdicts of the scorers that
+ * judged each trial (`verdicts.ts`). It classifies nothing: `teamai benchmark check` did that once, when the check ran.
  *
  * Results are never failure codes, and no value here enters record `status` or `steps[].outcome`: an older dashboard
  * drops a whole record on an enum value it does not know.
  */
+
 import path from 'node:path';
 import { z } from 'zod';
 import { AgentObservationSchema } from '../agent-observation.js';
 import { RunOriginSchema } from '../default-workflows.js';
-import type { EntryVerdict } from '../scorers/entry.js';
 import type { ArchivedPass, StepPass, StepState } from '../workflow/step-state.js';
 import { stepDefinitions } from '../workflow/scope.js';
 import { LimitSchema } from '../workflow/requirements.js';
 import type { RunState } from '../workflow/types.js';
 import { definedFields } from '../utils/defined-fields.js';
-import { CheckOutputSchema, type CheckResult } from '../workflow/check.js';
+import { CheckOutputSchema, type CheckResult } from '../scorers/check.js';
 import { compareAgent } from './agent-match.js';
 import { baselineStepOf, checkStepOf, correctnessScorerName, type BenchmarkPlan, type PlannedArm, type PlannedTask, type PlannedTrial } from './plan.js';
 import type { RunPlan } from './run-plan.js';
 import { ArmTeamSchema, SkillChangesSchema, TrialLimitsSchema } from './terms.js';
+import { leavesOut, skillDefinitionOf } from './team-without.js';
+import type { EntryVerdict } from './verdicts.js';
 
 export const TRIAL_RESULTS = ['passed', 'failed', 'error', 'unscored', 'not_run'] as const;
 
@@ -46,8 +48,17 @@ export const BenchmarkRecordSchema = z.object({
   /** The limits every trial's prompt ran under; absent when the suite set none. */
   limits: TrialLimitsSchema.optional(),
   baselineTeamRevision: z.string(),
+  /** The run ran only the tasks and arms `--task` and `--arm` chose, so it is never its suite's current version; absent: the whole suite. */
+  subset: z.literal(true).optional(),
   scorers: z.array(z.object({ name: z.string(), rubric: z.object({ sourceHash: z.string() }) })),
-  tasks: z.array(z.object({ id: z.string(), startingCommit: z.string(), sourceHash: z.string(), baseline: z.enum(BASELINES) })),
+  tasks: z.array(z.object({
+    id: z.string(), startingCommit: z.string(), sourceHash: z.string(), baseline: z.enum(BASELINES),
+    /** The team repo paths the task covers, each listed once, sorted; absent when it covers none. */
+    covers: z.array(z.string().min(1)).nonempty().optional(),
+    coversSkills: z.array(z.string().min(1).nullable()).nonempty().optional(),
+    /** Aligned with `covers`: the arms whose clone did not receive that path, as plan read it; absent on older records and when every arm received each path. */
+    coversWithheldFrom: z.array(z.array(z.string())).nonempty().optional(),
+  })),
   arms: z.array(z.object({
     name: z.string(), tool: z.string(), model: z.string().optional(), alias: z.string().optional(), effort: z.string().optional(),
     source: z.enum(['team', 'member']), team: ArmTeamSchema,
@@ -78,7 +89,13 @@ export const BenchmarkRecordSchema = z.object({
     agent: AgentObservationSchema.optional(),
     /** The team skills the trial loaded, each `loaded`, or `unknown` when a pass that did not load it went unobserved. */
     used: z.record(z.string().min(1), z.enum(['loaded', 'unknown'])).optional(),
-    /** What this install's judge attempts on the trial stated they cost, failed ones included; `complete: false` when one stated none. */
+    /**
+     * Each covered skill's routing value on this trial, in #1469's terms from the task instead of a judge: `fit` loaded
+     * and the task covers it, `idle` not loaded and it does not, `extra` loaded and it does not, `missed` not loaded and
+     * it does, `unknown` when no pass reported its loads. Absent when no task covers a skill.
+     */
+    routing: z.record(z.string().min(1), z.enum(['fit', 'idle', 'extra', 'missed', 'unknown'])).optional(),
+    /** What the judges of the trial's labels stated they cost; `complete: false` when a scorer of the trial has no label that states one. */
     scoringCost: z.object({ amount: z.number().nonnegative(), unit: z.string().min(1), complete: z.boolean() }).optional(),
   })),
 });
@@ -108,39 +125,62 @@ export function benchmarkRecordFile(runsRoot: string, run: string): string {
 }
 
 /**
- * The block buildEndRecord adds for a benchmark run that has ended. Pure, so the `done` envelope and a run with
- * recording off get the same block a published record holds.
+ * The block buildEndRecord adds for a benchmark run that has ended, with `verdicts`, those of its trials. Pure, so the
+ * `done` envelope and a run with recording off get the same block a published record holds.
  */
-export function benchmarkRecord(run: RunState, { plan, prefix }: RunPlan): BenchmarkRecord {
+export function benchmarkRecord(run: RunState, { plan, prefix }: RunPlan, verdicts: readonly EntryVerdict[]): BenchmarkRecord {
   const stateOf = (step: string): StepState | undefined => run.steps.find((state) => state.id === `${prefix}${step}`);
 
   const verdictsOf = (trial: PlannedTrial): EntryVerdict[] => {
     const pass = stateOf(trial.step)?.pass ?? 1;
 
-    return (run.verdicts ?? []).filter((verdict) => verdict.step === `${prefix}${trial.step}` && verdict.pass === pass);
+    return verdicts.filter((verdict) => verdict.step === `${prefix}${trial.step}` && verdict.pass === pass);
   };
 
-  const watched = [...new Set((plan.skillChanges ?? []).flatMap(({ skills }) => skills.map(({ name }) => name)))];
+  const namesOf = ({ covers, coversSkills }: PlannedTask): string[] => (covers ?? []).flatMap((covered, index) => {
+    const name = coversSkills?.[index];
+
+    return name !== undefined && name !== null ? [name] : [];
+  });
+
+  const coveredSkills = [...new Set(plan.tasks.flatMap(namesOf))];
+
+  const watched = [...new Set([...(plan.skillChanges ?? []).flatMap(({ skills }) => skills.map(({ name }) => name)), ...coveredSkills])];
 
   return definedFields<BenchmarkRecord>({
     suite: { name: plan.suite.name, sourceHash: plan.suite.sourceHash },
     repetitions: plan.repetitions,
     limits: plan.limits,
     baselineTeamRevision: plan.baselineTeamRevision,
+    subset: plan.subset,
     scorers: plan.scorers,
-    tasks: plan.tasks.map((task) => ({ id: task.id, startingCommit: task.startingCommit, sourceHash: task.sourceHash, baseline: baselineOf(stateOf(baselineStepOf(task.id)), task) })),
+    tasks: plan.tasks.map((task) => ({ id: task.id, startingCommit: task.startingCommit, sourceHash: task.sourceHash, baseline: baselineOf(stateOf(baselineStepOf(task.id)), task), covers: task.covers ? [...task.covers] : undefined, coversSkills: task.coversSkills ? [...task.coversSkills] : undefined, coversWithheldFrom: task.coversWithheldFrom?.map((arms) => [...arms]) })),
     arms: plan.arms,
     skillChanges: plan.skillChanges,
     trials: plan.trials.map((trial) => {
-      const verdicts = verdictsOf(trial);
-      const scoringCost = scoringCostOf(verdicts);
+      const judged = verdictsOf(trial);
+      const scoringCost = scoringCostOf(judged);
       const work = stateOf(trial.step);
-      const result = trialResultOf({ prompt: work, work: workOf(run, `${prefix}${trial.step}`), check: stateOf(checkStepOf(trial)), verdicts }, plan, trial);
+      const result = trialResultOf({ prompt: work, work: workOf(run, `${prefix}${trial.step}`), check: stateOf(checkStepOf(trial)), verdicts: judged }, plan, trial);
       const arm = plan.arms.find(({ name }) => name === trial.arm);
 
+      const task = plan.tasks.find(({ id }) => id === trial.task);
+      const covers = task === undefined ? [] : namesOf(task);
+      // An arm that runs without a covered skill by design, alone, with the directory holding it, with its definition
+      // file, or with no team assets at all, or whose selection pull does not deliver it to, reports no routing for it:
+      // the asset is absent, not misrouted.
+      const left = arm?.team.kind === 'without' ? arm.team.paths : arm?.team.kind === 'none' ? ['skills'] : [];
+
+      const absent = new Set(plan.tasks.flatMap((one) => (one.covers ?? []).flatMap((covered, index) => {
+        const name = one.coversSkills?.[index];
+        const withheld = arm !== undefined && (one.coversWithheldFrom?.[index] ?? []).includes(arm.name);
+
+        return name !== undefined && name !== null && (withheld || leavesOut(left, skillDefinitionOf(covered))) ? [name] : [];
+      })));
+
       const entry = arm?.workflow
-        ? projectionOf(promptPassesUnder(run, `${prefix}${trial.step}`), { arm, watched, unenforced: plan.limits?.maxTurns !== undefined ? ['max_turns'] : [] })
-        : projectionOf(settledPass(work), { arm, watched, unenforced: [] });
+        ? projectionOf(promptPassesUnder(run, `${prefix}${trial.step}`), { arm, watched, routingSkills: coveredSkills.filter((name) => !absent.has(name)), covers, unenforced: plan.limits?.maxTurns !== undefined ? ['max_turns'] : [] })
+        : projectionOf(settledPass(work), { arm, watched, routingSkills: coveredSkills.filter((name) => !absent.has(name)), covers, unenforced: [] });
 
       const recorded: BenchmarkRecord['trials'][number] = { ...trial, step: `${prefix}${trial.step}`, result, ...entry };
 
@@ -168,7 +208,8 @@ function scoringCostOf(verdicts: readonly EntryVerdict[]): BenchmarkRecord['tria
 /** What one prompt pass reported, as a step keeps it. */
 type PromptPass = Pick<StepPass, 'limit' | 'unenforced' | 'durationMs' | 'tokens' | 'cost' | 'agent' | 'used'>;
 
-type TrialEntry = Pick<BenchmarkRecord['trials'][number], 'limit' | 'unenforced' | 'durationMs' | 'tokens' | 'cost' | 'agent' | 'used'>;
+type TrialEntry = Pick<BenchmarkRecord['trials'][number], 'limit' | 'unenforced' | 'durationMs' | 'tokens' | 'cost' | 'agent' | 'used' | 'routing'>;
+
 
 /** What `state` reported of its current pass, or nothing when that pass settled no report. */
 function settledPass(state: StepState | undefined): PromptPass[] {
@@ -212,7 +253,7 @@ function promptPassesUnder(run: RunState, step: string): PromptPass[] {
  * `unenforced`, those no step of the trial could. Each `watched` skill no observed pass loaded is `unknown` when a pass went
  * unobserved; `used` is absent when none was observed. Empty for a trial whose work never ran.
  */
-function projectionOf(passes: readonly PromptPass[], { arm, watched, unenforced }: { arm: PlannedArm | undefined; watched: readonly string[]; unenforced: readonly UnenforcedLimit[] }): TrialEntry {
+function projectionOf(passes: readonly PromptPass[], { arm, watched, routingSkills, covers, unenforced }: { arm: PlannedArm | undefined; watched: readonly string[]; routingSkills: readonly string[]; covers: readonly string[]; unenforced: readonly UnenforcedLimit[] }): TrialEntry {
   const sum = (values: ReadonlyArray<number | undefined>): number | undefined => (values.some((value) => value !== undefined) ? values.reduce<number>((total, value) => total + (value ?? 0), 0) : undefined);
   const stated = passes.flatMap(({ tokens }) => (tokens ? [tokens] : []));
   const [costed] = passes.flatMap(({ cost }) => (cost ? [cost] : []));
@@ -245,7 +286,23 @@ function projectionOf(passes: readonly PromptPass[], { arm, watched, unenforced 
 
   if (observed.length > 0) entry.used = usedOf(observed.flatMap(({ skills }) => skills), observed.length < passes.length ? watched : []);
 
+  if (routingSkills.length > 0) entry.routing = routingOf(routingSkills, covers, entry.used);
+
   return entry;
+}
+
+/**
+ * Each covered skill's routing value on this trial, over every skill the suite's tasks cover: `fit` or `extra` when it
+ * loaded, by whether this trial's task covers it, `missed` or `idle` when an observed pass did not load it, by the same,
+ * `unknown` when no pass reported its loads. A trial with no `used` at all reported nothing: every covered skill is
+ * `unknown`, never `idle` or `missed`.
+ */
+function routingOf(skills: readonly string[], covers: readonly string[], used: TrialEntry['used']): NonNullable<TrialEntry['routing']> {
+  return Object.fromEntries(skills.map((skill): [string, NonNullable<TrialEntry['routing']>[string]] => {
+    const load = used === undefined ? 'unknown' : used[skill] === 'loaded' ? 'loaded' : used[skill] === 'unknown' ? 'unknown' : 'not_loaded';
+
+    return [skill, load === 'loaded' ? (covers.includes(skill) ? 'fit' : 'extra') : load === 'not_loaded' ? (covers.includes(skill) ? 'missed' : 'idle') : 'unknown'];
+  }));
 }
 
 /** Each skill in `loaded`, and each of `unsure` not in it as `unknown`. */

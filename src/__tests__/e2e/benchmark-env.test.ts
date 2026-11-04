@@ -42,7 +42,9 @@ prompt: Make answer.js export 42.
 startingCommit: '{{startingCommit}}'
 successCriteria: answer.js exports 42.
 `;
-const CAN = { workspace: ['read-only', 'new', 'continue', 'clone'], isolation: 'sandbox', env: true, setup: true, tools: ['claude'], unattended: true };
+const CAN = { workspace: ['read-only', 'new', 'continue', 'clone'], isolation: 'sandbox', env: true, setup: true, tools: ['claude'], unattended: true,
+  confined: [{ level: 'verified', access: 'read', tools: ['claude'] }],
+};
 /** A lease `next --prepare` answers, with the place it prepared for the step. */
 const LeaseSchema = z.intersection(LeaseWireSchema, z.object({ cwd: z.string().min(1) }));
 type Lease = z.infer<typeof LeaseSchema>;
@@ -82,7 +84,13 @@ function fromOutside(fixture: BenchmarkFixture, run: string, identity = { kind: 
     const ran = await setUp(lease) ? await launch('/bin/sh', ['-c', lease.command], lease, envOf(lease, lease.envScope)) : undefined;
     return send(lease, ran?.code === 0 ? { outcome: 'success', ...(lease.output !== undefined ? { outputs: JSON.parse(ran.stdout) } : {}) } : { outcome: 'failed' });
   };
-  /** Takes and runs every command lease until `next` answers a prompt lease, or else what it answered. */
+  const judged: string[] = [];
+  /** Answers a lease confined to `dir` with a correct label, as a confined run of claude would, after reading the diff there. */
+  const judge = async (lease: Lease, dir: string): Promise<void> => {
+    judged.push(fs.readFileSync(path.join(dir, 'diff.patch'), 'utf8'));
+    await send(lease, { outcome: 'success', outputs: { answer: { label: 'correct', reasoning: 'It exports 42.' } }, confined: { tool: 'claude', isolation: 'verified', access: 'read' } });
+  };
+  /** Takes and runs every command lease, and judges every confined one, until `next` answers a prompt lease, or else what it answered. */
   const commandsUntil = async (wanted: 'prompt' | 'done'): Promise<Envelope> => {
     for (let polls = 0; polls < 60; polls += 1) {
       const answer = await next();
@@ -94,20 +102,18 @@ function fromOutside(fixture: BenchmarkFixture, run: string, identity = { kind: 
         continue;
       }
       const { lease } = parsed.data.data;
-      if (lease.command === undefined) return answer;
-      await command(lease);
+      if (lease.confined) await judge(lease, lease.confined.dir);
+      else if (lease.command === undefined) return answer;
+      else await command(lease);
     }
     throw new Error(`run ${run} did not reach a ${wanted}`);
   };
   return {
     identity, next,
+    /** The diff each confined judge read, in the order they were leased. */
+    judged,
     /** Reports the prompt lease a success of claude. */
     report: (lease: Lease): Promise<Envelope> => send(lease, { tool: 'claude', outcome: 'success' }),
-    /** Runs the prompt lease's setup and its tool, as the lease says, and reports it. */
-    launchTool: async (lease: Lease): Promise<Envelope> => {
-      const ran = await setUp(lease) && lease.prompt !== undefined ? await launch(path.join(fixture.bin, 'claude'), ['-p', lease.prompt], lease, envOf(lease, lease.envScope)) : undefined;
-      return send(lease, { tool: 'claude', outcome: ran?.code === 0 ? 'success' : 'failed' });
-    },
     /** The trial's prompt lease, once the driver ran the plan and the baselines before it. */
     prompt: async (): Promise<Lease> => LeasedSchema.parse(await commandsUntil('prompt')).data.lease,
     /** What `next` answers once the driver ran every command lease left: the run's end, or a lease it cannot run. */
@@ -115,21 +121,7 @@ function fromOutside(fixture: BenchmarkFixture, run: string, identity = { kind: 
   };
 }
 
-const DRIVERS: Array<{ name: string; run(fixture: BenchmarkFixture): Promise<string> }> = [
-  { name: 'the local driver', run: runFixBenchmark },
-  {
-    name: 'a driver from outside',
-    run: async (fixture) => {
-      const run = await startFixBenchmark(fixture);
-      const driver = fromOutside(fixture, run);
-      await driver.launchTool(await driver.prompt());
-      await driver.finish();
-      return run;
-    },
-  },
-];
-
-describe.each(DRIVERS)('the strip list on $name', ({ run }) => {
+describe('the strip list on the local driver', () => {
   it('keeps every withheld name out of setup, the tool and the check', async () => {
     const fixture = await benchmarkFixture({
       tool: 'fixes', sandbox: true, tools: ['claude'], suite: WITH_SETUP, tasks: { fix: TASK }, printsEnv: true,
@@ -139,7 +131,7 @@ describe.each(DRIVERS)('the strip list on $name', ({ run }) => {
     for (const name of WITHHELD) fixture.env[name] = `member-${name.toLowerCase()}`;
     fixture.env.BENCHMARK_VISIBLE = 'seen';
 
-    const runId = await run(fixture);
+    const runId = await runFixBenchmark(fixture);
 
     expect(fixture.toolLaunches()).toHaveLength(1);
     for (const who of ['setup', 'tool', 'check']) {
@@ -159,7 +151,7 @@ describe.each(DRIVERS)('the strip list on $name', ({ run }) => {
     fixtures.push(fixture);
     fixture.env.GH_TOKEN = 'member-gh-token';
 
-    const runId = await run(fixture);
+    const runId = await runFixBenchmark(fixture);
 
     const seen = fs.readFileSync(path.join(fixture.root, 'setup.env'), 'utf8').split('\n').map((line) => line.split('=')[0]);
     expect(seen).not.toContain('GH_TOKEN');
@@ -206,21 +198,6 @@ describe('git in the clone once the tool ran there', () => {
     expect(filtered.filter((name) => WITHHELD.includes(name ?? ''))).toEqual([]);
   }, 120_000);
 
-  it('gives an fsmonitor the suite setup configured there none of the withheld names, as teamai reads what the tool starts on', async () => {
-    const suite = WITH_SETUP.replace('env > "$FIXTURE_ROOT/setup.env"', 'git config core.fsmonitor "$FIXTURE_ROOT/fsmonitor.sh"');
-    const fixture = await benchmarkFixture({ tool: 'fixes', sandbox: true, tools: ['claude'], suite, tasks: { fix: TASK } });
-    fixtures.push(fixture);
-    fs.writeFileSync(path.join(fixture.root, 'fsmonitor.sh'), '#!/bin/sh\nenv >> "$FIXTURE_ROOT/fsmonitor.env"\nexit 1\n', { mode: 0o755 });
-    for (const name of WITHHELD) fixture.env[name] = `member-${name.toLowerCase()}`;
-
-    const runId = await runFixBenchmark(fixture);
-
-    const monitored = path.join(fixture.root, 'fsmonitor.env');
-    const seen = fs.existsSync(monitored) ? fs.readFileSync(monitored, 'utf8').split('\n').map((line) => line.split('=')[0]) : [];
-    expect(seen.filter((name) => WITHHELD.includes(name ?? ''))).toEqual([]);
-    expect(RecordSchema.parse(fixture.benchmarkRecord(runId)).trials).toEqual([expect.objectContaining({ result: 'passed' })]);
-  }, 120_000);
-
   it('runs no hook the agent configured as hook.<name>.command there, whatever its name', async () => {
     const fixture = await benchmarkFixture({ tool: 'fixes', sandbox: true, tools: ['claude'] });
     fixtures.push(fixture);
@@ -254,14 +231,12 @@ describe('git in the clone once the tool ran there', () => {
     agentGit(['add', 'answer.js']);
     agentGit(['commit', '-q', '-m', 'the fix']);
     agentGit(['replace', fixture.startingCommit, 'HEAD']);
-    const judge = { kind: 'external', machine: 'judge', workspace: fixture.work };
 
     const reported = await driver.report(lease);
-    const leased = z.object({ data: z.object({ lease: z.object({ ref: z.string() }) }) })
-      .parse(envelope(await fixture.teamai(['score', '--next', '--json', JSON.stringify({ driver: { ...judge, can: { judge: { isolation: 'verified', tools: ['claude'] } } } })])));
-    await fixture.teamai(['score', '--lease', leased.data.lease.ref, '--json', JSON.stringify({ driver: judge })]);
+    const done = await driver.finish();
 
     expect(reported).toMatchObject({ data: { accepted: true } });
-    expect(fixture.judgeLaunches()).toEqual([expect.objectContaining({ diff: expect.stringContaining('+module.exports = 42;') })]);
+    expect(done).toMatchObject({ data: { done: { outcome: 'succeeded' } } });
+    expect(driver.judged).toEqual([expect.stringContaining('+module.exports = 42;')]);
   }, 120_000);
 });

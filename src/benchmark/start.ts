@@ -4,11 +4,13 @@
  */
 import fs from 'node:fs/promises';
 import os from 'node:os';
+
 import path from 'node:path';
 import { isRecordableLabel, isRecordableName, observeCheckout } from '../agent-observation.js';
 import { loadLocalConfigForScope } from '../config.js';
 import { isModelAlias, loadModelAliases, loadTeamModelAliases, noModelCause, noModelReason, resolveModelValue, type ModelAliases, type ModelResolution, type NoModel } from '../models/aliases.js';
 import { pinScorers } from '../scorers/cache.js';
+import { RunScorers } from '../scorers/run-scorers.js';
 import type { PinnedScorer } from '../scorers/pin.js';
 import { resolveTeamRef, TeamRefError } from '../team-ref.js';
 import { roleDeclaration, type RoleDeclaration } from '../roles.js';
@@ -20,17 +22,18 @@ import { loadCachedSuite, readSuiteFiles } from './suite-cache.js';
 import { error } from '../workflow/engine.js';
 import { runDeadline } from '../workflow/limits.js';
 import { findAttemptRun } from '../workflow/run-location.js';
-import { judgeUnavailable } from '../workflow/scoring.js';
+import { judgeUnavailable } from '../scorers/judges-here.js';
 import type { WorkflowEnvelope, WorkflowFailure } from '../workflow/types.js';
 import { formatDiagnostic } from '../workflow/parse.js';
 import { git } from '../workflow/worktree.js';
 import { addedOf, compileBundle, freezePlan, type BenchmarkPlan, type CompiledBundle, type PlannedArm } from './plan.js';
-import { defaultsArmOf, parseSuite, type Arm, type Suite, type TaskJudge } from './suite.js';
+import { defaultsArmOf, parseSuite, type Arm, type Suite, type Task, type TaskJudge } from './suite.js';
+import { coveredDelivery, coveredSkillName, teamFilesAt } from './team-without.js';
 import { pinArmWorkflow, type PinnedArmWorkflow } from './arm-workflow.js';
 import type { TeamSelection } from '../workflow/clone.js';
 import type { ArmTeam, SkillChanges } from './terms.js';
-import type { Added } from '../workflow/check.js';
-import { runCheckAt, type CheckRun } from '../workflow/check-run.js';
+import type { Added } from '../scorers/check.js';
+import { runCheckAt, type CheckRun } from '../scorers/check-run.js';
 import { commitCacheOf } from '../workflow/place/place.js';
 import { leavesOut, withoutRefusal } from './team-without.js';
 import { commitCheckFiles, trialBlocker, type CommittedSuite } from './trial.js';
@@ -44,15 +47,23 @@ interface BenchmarkStart {
   memberAliases: boolean;
   /** Every step that runs the plan is a strict sandbox, so each trial prompt runs `permissions: unattended`. */
   unattended: boolean;
+  /** The task ids and arm names to run, in any order; `[]` runs all of them. */
+  chosen: Chosen;
+}
+
+/** What `--task` and `--arm`, or the inputs `tasks` and `arms`, chose of a suite; `[]` chooses all. */
+export interface Chosen {
+  tasks: readonly string[];
+  arms: readonly string[];
 }
 
 /**
- * What `teamai benchmark plan` prints: the workflow bundle a benchmark run's `from` step runs, its team scorers pinned at
- * `teamRevision`, the frozen baseline, and `plan`, the measurement its `check` and `report` steps read. Each is frozen
- * as `planBenchmark` freezes it, and the suite's timeout comes with them.
+ * What `teamai benchmark plan` prints: the workflow bundle a benchmark run's `from` step runs, and `plan`, the
+ * measurement its `check` and `report` steps read. Each is frozen as `planBenchmark` freezes it, and the suite's timeout
+ * comes with them. The correctness scorers it generates are files of the run, which `plan` writes.
  */
 export interface BenchmarkPlanned {
-  definition: CompiledBundle & { teamRevision: string };
+  definition: Omit<CompiledBundle, 'scorers'>;
   plan: BenchmarkPlan;
 }
 
@@ -61,7 +72,7 @@ export interface BenchmarkPlanned {
  * timeout, which bounds the run. Fills the commit cache with every commit a trial reads. Refused, as `team_ref_blocked`,
  * when this machine cannot pin the team a trial runs, so no trial runs with a team it did not ask for.
  */
-export async function planBenchmark(config: LocalConfig, name: string, options: BenchmarkStart): Promise<{ planned: BenchmarkPlanned; timeoutMs: number } | { refused: Refusal }> {
+export async function planBenchmark(config: LocalConfig, name: string, options: BenchmarkStart): Promise<{ planned: BenchmarkPlanned; generated: CompiledBundle['scorers']; timeoutMs: number } | { refused: Refusal }> {
   // First: no suite, arm or commit read later changes that this machine cannot pin the team a trial gets.
   const blocked = await trialBlocker(config);
 
@@ -72,24 +83,21 @@ export async function planBenchmark(config: LocalConfig, name: string, options: 
   const { suite, plan, committed, armWorkflows } = frozen;
   const { definition, workflows, scorers } = compileBundle(plan, committed, { armWorkflows, unattended: options.unattended });
 
-  return {
-    planned: { definition: { definition, workflows, scorers, teamRevision: plan.baselineTeamRevision }, plan },
-    timeoutMs: suite.timeoutMs,
-  };
+  return { planned: { definition: { definition, workflows }, plan }, generated: scorers, timeoutMs: suite.timeoutMs };
 }
 
 /**
  * `teamai benchmark plan <suite>`, as a step of the run whose attempt `env` marks: the suite planned from the run's
- * checkout. Refused when the run has no deadline, or one later than the suite's timeout allows, since then the suite's
+ * checkout, its generated correctness scorers written as files of the run, which `teamai score plan` reads. Refused when the run has no deadline, or one later than the suite's timeout allows, since then the suite's
  * timeout would bound nothing: start it with `workflow start --timeout`, as `teamai benchmark run` does. Its trial
  * prompts run unattended only when every step that runs the plan is a strict sandbox (`trialsUnattended`).
  */
-export async function planStep(name: string, env: NodeJS.ProcessEnv, { memberAliases }: Pick<BenchmarkStart, 'memberAliases'>): Promise<{ planned: BenchmarkPlanned } | { failure: WorkflowFailure }> {
+export async function planStep(name: string, env: NodeJS.ProcessEnv, { memberAliases, chosen }: Pick<BenchmarkStart, 'memberAliases' | 'chosen'>): Promise<{ planned: BenchmarkPlanned } | { failure: WorkflowFailure }> {
   const found = await findAttemptRun(env);
 
   if ('error' in found) return { failure: found.error };
   const { config, run, step } = found;
-  const planned = await planBenchmark(config, name, { checkout: run.checkout ?? process.cwd(), memberAliases, unattended: trialsUnattended(run, step.id) });
+  const planned = await planBenchmark(config, name, { checkout: run.checkout ?? process.cwd(), memberAliases, unattended: trialsUnattended(run, step.id), chosen });
 
   if ('refused' in planned) return { failure: planned.refused.error };
   const limit = runDeadline(run) === undefined ? undefined : Math.min(...[run.definition.timeout, run.timeout].filter((ms) => ms !== undefined));
@@ -99,6 +107,8 @@ export async function planStep(name: string, env: NodeJS.ProcessEnv, { memberAli
 
     return { failure: { code: 'invalid_arguments', message: `Run ${run.id} ${bound}, and suite "${name}" allows ${durationText(planned.timeoutMs)}. Start it with teamai workflow start ${run.name} --timeout ${durationText(planned.timeoutMs)}, or with teamai benchmark run ${name}, which sets it.` } };
   }
+
+  await RunScorers.writeGenerated(config, run.id, planned.generated);
 
   return { planned: planned.planned };
 }
@@ -123,11 +133,20 @@ async function freezeSuite(config: LocalConfig, name: string, options: Benchmark
 
   if ('refused' in pulled) return refuse(error('team_revision_unpullable', pulled.refused));
   const { revision } = pulled;
-  const found = await loadCachedSuite(config, name);
+  const cached = await loadCachedSuite(config, name);
 
-  if (found === null) {
+  if (cached === null) {
     return refuse(error('benchmark_not_found', `Suite "${name}" has no runnable version for this member. Check benchmarks/${name}/suite.yaml and that your roles or projects receive its namespace, push it, run teamai pull, and start again.`));
   }
+
+  const tasks = chosenOf(cached.tasks, options.chosen.tasks, ({ id }) => id);
+
+  if (!tasks.ok) return refuse(error('invalid_arguments', `Suite "${name}" has no task "${tasks.missing}". Its tasks: ${cached.tasks.map(({ id }) => id).join(', ')}.`));
+  const chosenArms = chosenOf(cached.arms, options.chosen.arms, ({ name: arm }) => arm);
+
+  if (!chosenArms.ok) return refuse(error('invalid_arguments', `Suite "${name}" has no arm "${chosenArms.missing}". Its arms: ${cached.arms.map(({ name: arm }) => arm).join(', ')}.`));
+  const found: Suite = { ...cached, tasks: tasks.chosen, arms: chosenArms.chosen };
+  const isSubset = found.tasks.length < cached.tasks.length || found.arms.length < cached.arms.length;
 
   const unreachable = await unreachableTask(config, found, options.checkout);
 
@@ -194,7 +213,10 @@ async function freezeSuite(config: LocalConfig, name: string, options: Benchmark
   const skillChanges = await skillChangesOf(config, arms, { baseline: revision, defaults: defaultsArmOf(found)?.name });
 
   if ('refused' in skillChanges) return refuse(skillChanges.refused);
-  const plan = freezePlan({ committed: committed.suite, baselineTeamRevision: revision, selection: selectionOf(config), arms, scorers: pinned, skillChanges: skillChanges.changes });
+  const covered = await coveredTaskRefusal(config, { tasks: found.tasks, pulled: revision, arms, member: selectionOf(config) });
+
+  if ('refusal' in covered) return refuse(covered.refusal);
+  const plan = freezePlan({ committed: committed.suite, baselineTeamRevision: revision, selection: selectionOf(config), arms, scorers: pinned, coveredSkills: covered.skills, coveredWithheldFrom: covered.withheldFrom, skillChanges: skillChanges.changes, isSubset });
   const { scorers: generated } = compileBundle(plan, committed.suite, { armWorkflows, unattended: options.unattended });
   const criteria = found.tasks.find((task) => task.judge.kind === 'criteria');
   const needs = found.scorers.length > 0 ? `its scorers ${found.scorers.join(', ')}` : criteria ? `task "${criteria.id}" has successCriteria` : undefined;
@@ -207,7 +229,63 @@ async function freezeSuite(config: LocalConfig, name: string, options: Benchmark
   return { ok: true, suite: found, plan, committed: committed.suite, pinned, armWorkflows };
 }
 
+/** The items of `all` that `names` names, in `all`'s order, or the first name none of them has; `[]` names all of them. */
+function chosenOf<TItem>(all: [TItem, ...TItem[]], names: readonly string[], nameOf: (item: TItem) => string): { ok: true; chosen: [TItem, ...TItem[]] } | { ok: false; missing: string } {
+  const missing = names.find((name) => !all.some((item) => nameOf(item) === name));
+
+  if (missing !== undefined) return { ok: false, missing };
+  const [first, ...rest] = all.filter((item) => names.length === 0 || names.includes(nameOf(item)));
+
+  // Every name matched an item, so the filter kept one at least.
+  return { ok: true, chosen: first === undefined ? all : [first, ...rest] };
+}
+
 type ArmResolution = { ok: true; arm: PlannedArm } | { ok: false; message: string };
+
+/**
+ * Why start refuses the paths the suite's tasks cover, or undefined when every one can be compared: a path the pulled
+ * team revision does not have or that no arm's clone receives (`coveredDelivery`, the same resolvers as an arm's
+ * `without`), and
+ * two covered skill paths of the same bare name, which a trial's load record could not tell apart.
+ */
+async function coveredTaskRefusal(config: LocalConfig, { tasks, pulled, arms, member }: { tasks: readonly Task[]; pulled: string; arms: readonly PlannedArm[]; member: TeamSelection }): Promise<{ refusal: Refusal } | { skills: Record<string, string | null>; withheldFrom: Record<string, string[]> }> {
+  const covers = tasks.flatMap((task) => task.covers ?? []);
+
+  if (covers.length === 0) return { skills: {}, withheldFrom: {} };
+
+  const listed = await teamFilesAt(config, { paths: covers, revision: pulled });
+
+  // SAFETY: teamFilesAt fails only with `arm_team_unresolved`, reworded for the plan step that reads the team once.
+  if ('failed' in listed) return { refusal: error('arm_team_unresolved', `A task covers ${listed.failed.message}`) };
+
+  // Two different paths may share one bare skill name, which a trial's load record cannot tell apart; the same path twice is one.
+  const byName = new Map<string, string>();
+
+  for (const covered of new Set(covers)) {
+    const bare = coveredSkillName(covered, listed.files);
+
+    if (bare === undefined) continue;
+
+    const other = byName.get(bare);
+
+    if (other !== undefined) {
+      return { refusal: error('task_covers_ambiguous', `Tasks cover ${other} and ${covered}, two skills of the same name ${bare}, which a trial's load record cannot tell apart. Cover one of them, fix the team's tasks, push them, run teamai pull, and start again.`) };
+    }
+
+    byName.set(bare, covered);
+  }
+
+  const delivered = await coveredDelivery(config, { paths: [...new Set(covers)], revision: pulled, arms, member, files: listed.files });
+
+  if ('refusal' in delivered) return { refusal: error('arm_team_unresolved', delivered.refusal.message) };
+
+  const skills = new Map<string, string | null>();
+
+  for (const covered of new Set(covers)) skills.set(covered, coveredSkillName(covered, listed.files) ?? null);
+
+  return { skills: Object.fromEntries(skills), withheldFrom: delivered.withheldFrom };
+}
+
 
 /** A refusal before any run exists. */
 type Refusal = ReturnType<typeof error>;
@@ -226,10 +304,10 @@ async function plannedArm(config: LocalConfig, arm: Arm, pulled: string, aliases
 
 /**
  * The team assets of `arm` as the plan freezes them: a ref resolved, as `pull --team-ref` resolves it, to a commit on the
- * team remote; the paths it runs without checked at the pulled revision (`withoutRefusal`). An arm without team assets is refused on a
+ * team remote; the paths it runs without checked at the pulled revision, with the arm's role (`withoutRefusal`). An arm without team assets is refused on a
  * machine whose user-scope install delivers to its tool, since the tool would read those assets from the home.
  */
-async function resolveTeam(config: LocalConfig, { name, tool, team }: Arm, pulled: string): Promise<{ ok: true; team: ArmTeam } | Refused> {
+async function resolveTeam(config: LocalConfig, { name, tool, team, role }: Arm, pulled: string): Promise<{ ok: true; team: ArmTeam } | Refused> {
   switch (team.kind) {
     case 'pulled':
       return { ok: true, team: { kind: 'pulled', revision: pulled } };
@@ -258,7 +336,7 @@ async function resolveTeam(config: LocalConfig, { name, tool, team }: Arm, pulle
     }
 
     case 'without': {
-      const refusal = await withoutRefusal(config, { arm: name, paths: team.paths, revision: pulled, selection: selectionOf(config) });
+      const refusal = await withoutRefusal(config, { arm: name, paths: team.paths, revision: pulled, selection: selectionOf(config), role });
 
       if (refusal?.code === 'arm_team_unreadable') return { ok: false, refused: error('arm_team_unreadable', refusal.message) };
 

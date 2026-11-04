@@ -114,6 +114,41 @@ teamai push --role frontend
 teamai remove agents code-reviewer
 ```
 
+### Replace the recall agent
+
+While [recall](knowledge.md#enabling--disabling-recall) is on, teamai installs its own `teamai-recall` agent. A team agent with that name replaces it, the way a team workflow replaces a [default workflow](workflow.md#default-workflows). Put it in `agents/` for everyone, or in `agents/<namespace>/` for one role:
+
+```yaml
+# agents/frontend/teamai-recall.yaml
+name: teamai-recall
+description: Search the team knowledge base for a frontend task and return doc_ids
+tools: [Bash, Read, Grep, Glob]
+instructions: |
+  Run `teamai recall --caller teamai-recall "<task>"` and read the top three hits.
+  For each component the task names, grep src/design-system/ and its Storybook stories.
+  Return at most ten lines: doc_ids, file paths, and the one rule that applies.
+```
+
+Keep `--caller teamai-recall` on each `teamai recall` call, as teamai's agent does: it is how the docs the agent opens are credited to recall.
+
+```console
+# a member with the frontend role
+$ teamai pull
+✔ [workspace] Synced 1 agents
+$ head -3 .claude/agents/teamai-recall.md
+---
+name: teamai-recall
+description: Search the team knowledge base for a frontend task and return doc_ids
+
+# a member with the backend role keeps teamai's
+$ head -3 .claude/agents/teamai-recall.md
+---
+name: teamai-recall
+description: >-
+```
+
+Once the team file exists, edit the copy in a tool and run `teamai push`, as for any team agent. An edit to teamai's own copy is never pushed, so the first version goes into the team repo as a commit. Delete the file, and the next `pull` puts teamai's agent back. While recall is off, pull installs neither.
+
 `pull` writes each tool's own format into that tool's agents directory: `<name>.toml` for the Codex family, `<name>.agent.md` for Copilot, `<name>.json` for Kiro, and `<name>.md` for the rest. Trae and Trae CN load `.trae/agents` only while the Beta setting "Enable Subagents Directory" is on, and accept only their own model ids, so their copy leaves out the agent's `model`. Trae CN's user copy in `~/.trae-cn/agents` takes one an alias or `tool_extras.trae-cn` gives it. A project's `.trae/agents` is read by both editions, so it never gets a `model`, and it takes the other keys of both `tool_extras.trae` and `tool_extras.trae-cn`; an agent whose two editions give one key different values is skipped there, with a warning naming the key. `push` refuses an edit to that file that changes or removes a key the other edition gives.
 
 Antigravity's copy keeps no team `model` (agy skips an agent whose model it does not know), only one an alias maps for agy, and lists agy's own names for the agent's tools: `tools: [Bash, Read]` becomes `run_command`, `view_file` and `read_file`. Without them an agy subagent has no shell. In a project, `.agents/agents` is agy's, so Muse Code gets no copy there while agy is installed. The CLI and Antigravity 2.0 run the agent as a subagent; Antigravity IDE has none, so its model can only hand the work to `agy --agent <name>` when the CLI is installed.
@@ -352,6 +387,8 @@ Write secrets as `${VAR}` and declare the key in `env/secrets.yaml`. A server fo
 
 For stdio servers, `env` keys stay literal in Codex's TOML: `HTTP.PROXY` is one variable, and names such as `ProgramFiles(x86)` are quoted automatically.
 
+Codex MCP table headers can use bare, single-quoted or double-quoted `mcp_servers` keys, including on sub-tables. Quoting does not change which server teamai updates or protects as the member's own.
+
 ZCode servers use `mcp.servers` in `~/.zcode/cli/config.json` or the project's `.zcode/config.json`. This follows the 3.16.2 source; 3.15.1 is not certified. Pull moves only unchanged teamai entries out of `~/.agents/mcp.json`. Doctor names other servers there because the desktop app stops reading that fallback once the native config has servers.
 
 Antigravity takes user servers in `~/.gemini/config/mcp_config.json`. It reads a project's servers only from a plugin, so teamai writes them as one:
@@ -402,42 +439,32 @@ profiles:
 teamai models switch tokenhub
 ```
 
-## Push one file to an exact path
+## Propose a file from a workflow step
 
-`teamai push --file <local file> --path <team path>` proposes one file, byte for byte, at one team path, as a pull request. Nothing else in your team clone joins it, and nothing rewrites or moves it:
+A step with `workspace: { team: { branch } }` runs in a fresh clone of the team repo, and `deliver: pr` proposes what it changed there as one pull request. This workflow proposes one scorer file, byte for byte:
 
-```console
-$ teamai push --file /tmp/refresh-race.yaml --path benchmarks/fix-auth/tasks/refresh-race.yaml
-✔ Pull Request created: https://github.com/acme/team/pull/77
-
-$ teamai push --file ./review.md --path scorers/review.md
-✔ Pull Request created: https://github.com/acme/team/pull/78
-
-$ teamai push --file /tmp/refresh-race.yaml --path benchmarks/fix-auth/tasks/refresh-race.yaml   # the same bytes again
-ℹ No changes to push: benchmarks/fix-auth/tasks/refresh-race.yaml already holds these bytes on main.
-
-$ teamai push --file /tmp/refresh-race.yaml --path benchmarks/fix-auth/refresh-race.yaml
-✖ benchmarks/fix-auth/refresh-race.yaml is not a benchmark task path. A task goes in benchmarks/<suite>/tasks/<task>.yaml or benchmarks/<namespace>/<suite>/tasks/<task>.yaml.
-
-$ teamai push --file /tmp/refresh-race.yaml --path benchmarks/missing/tasks/refresh-race.yaml
-✖ benchmarks/missing/suite.yaml does not exist, so benchmarks/missing/tasks/refresh-race.yaml belongs to no suite. Pick a suite the team repo has under benchmarks/.
-
-$ teamai push --file /tmp/refresh-race.yaml --path benchmarks/fix-auth/tasks/refresh-race.yaml --role web
-✖ --path names the destination, so it cannot be combined with --skill, --role, --project, --shared, --all or --carried.
+```yaml
+schemaVersion: v1alpha1
+name: propose-scorer
+description: Propose one scorer file to the team as a pull request, on a branch of its own.
+inputs: { file: string, name: string }
+steps:
+  - id: propose
+    workspace: { team: { branch: "teamai/scorers/{{ inputs.name }}" } }
+    deliver: pr
+    command: mkdir -p scorers && cp "$FILE" "scorers/$NAME.md"
+    env: { FILE: "{{ inputs.file }}", NAME: "{{ inputs.name }}" }
 ```
 
-[teamai-session-to-task](benchmarks.md#turn-a-session-into-a-task) proposes the task file it drafts this way.
+```text
+teamai workflow start propose-scorer --driver local --inputs '{"file":"/tmp/review.md","name":"review"}'
+  first run                        opens "propose-scorer: scorers/review.md" from teamai/scorers/review
+  /tmp/review.md edited, run again updates that pull request
+  bytes main already has           pushes nothing and opens no pull request
+  name "../review"                 fails before any clone: git cannot name the branch
+```
 
-| Flags | Result |
-| --- | --- |
-| `--file` and `--path` | Pushes that file to that path on a new branch from the default branch, without asking, and opens the pull request as `push` does. Your team clone's files, index and branch stay as they were. |
-| only one of them | Refused: they go together. |
-| with `--skill`, `--role`, `--project`, `--shared`, `--all` or `--carried` | Refused, as above. |
-| with `--branch` | Pushes to that branch, which cannot be the default branch. When the branch already has an open pull request, it is rebuilt from the default branch with this file and that pull request is updated, not a new one opened: run the same command again after you edit the file. The rebuild holds only this file, so a file an earlier push put on the branch leaves the pull request. A branch origin already has with no open pull request is refused, so its commits stay. |
-| `--path` outside `skills/`, `rules/`, `scorers/`, `benchmarks/` or another directory teamai pulls, with `..`, or through a symlink in the team repo | Refused. |
-| `--path` under `benchmarks/` | Must be a task of a suite the default branch has. |
-
-In single-repo mode the pull request holds `.teamai/<path>`, and your checkout's files, index and `HEAD` stay as they were.
+The commit must be one `teamai pull` would take; [The team workspace](workflow.md#the-team-workspace) lists what is refused. [teamai-session-to-task](benchmarks.md#turn-a-session-into-a-task) proposes the task file it drafts this way.
 
 ## Packages
 
@@ -464,7 +491,7 @@ After pull, run `teamai packages`.
 
 ## Sessions
 
-Unattended runs now publish their sessions by default. In CI, on a cloud VM or in a hosted job, [`teamai score --drain`](scorers.md#drain-before-an-unattended-job-ends) archives the sessions this machine captured as unattended, and the step sessions of the workflow runs driven here, scrubbed, on `teamai-reports`. The local driver runs it at the end of an unattended run. To keep the old behavior, set `unattended: off`:
+Unattended runs now publish their sessions by default. In CI, on a cloud VM or in a hosted job, [`teamai score --drain`](scorers.md#drain-before-an-unattended-job-ends) archives, through a `teamai-finished-sessions` run, the sessions this machine captured as unattended, and the step sessions of the workflow runs driven here, scrubbed, on `teamai-reports`. The local driver runs it at the end of an unattended run. To keep the old behavior, set `unattended: off`:
 
 ```yaml
 # teamai.yaml
@@ -479,7 +506,7 @@ sessions:
   publish: { attended: ask, unattended: auto }
 ```
 
-Attended `ask` proposes publishing when the friction reminder offers [`teamai-share-learnings`](workflow.md#teamai-share-learnings-and-teamai-share-session), and the person confirms it once, at the start. An agent that starts the run with `--confirmed` can confirm it for them, and teamai cannot check that they did. Otherwise a person's sessions are archived only by a command such as `teamai session push`. Unattended `ask` acts as `off`, since nobody is there to confirm. Attended `auto` archives a session once nothing has happened in it for six hours, in the background pass that judges finished sessions. Publishing always scrubs, which also rewrites local paths ([what a scrubbed session keeps](dashboard.md#what-a-scrubbed-session-keeps)). An HTTP team keeps no session archive, so there `sessions.publish` acts as `off`, and `teamai doctor` says so.
+Attended `ask` proposes publishing when the friction reminder offers [`teamai-share-learnings`](workflow.md#teamai-share-learnings-and-teamai-share-session), and the person confirms it once, at the start. An agent that starts the run with `--confirmed` can confirm it for them, and teamai cannot check that they did. Otherwise a person's sessions are archived only by a command such as `teamai session push`. Unattended `ask` acts as `off`, since nobody is there to confirm. Attended `auto` archives a session once nothing has happened in it for six hours, in the [`teamai-finished-sessions`](scorers.md#teamai-finished-sessions) run a session start begins, which also judges finished sessions. A session pushed by hand before it finished is archived again once something happened in it after that push. Publishing always scrubs, which also rewrites local paths ([what a scrubbed session keeps](dashboard.md#what-a-scrubbed-session-keeps)). An HTTP team keeps no session archive, so there `sessions.publish` acts as `off`, and `teamai doctor` says so.
 
 A member's `config.yaml` wins, one mode at a time. A mode it does not name falls through to `teamai.yaml`:
 
