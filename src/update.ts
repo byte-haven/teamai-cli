@@ -52,6 +52,34 @@ export function resolveRegistryForPackage(pkgName: string): string {
   return PUBLIC_REGISTRY;
 }
 
+const KilledErrorSchema = z.object({ killed: z.literal(true) });
+
+/**
+ * Whether an `execFile` rejection is the install being cut off rather than
+ * npm reporting a problem of its own. Three shapes reach here:
+ *
+ * - the `timeout` firing: Node kills the child with a signal, leaves `code`
+ *   null and puts the bare command line in the message;
+ * - the output cap: an install that writes more than `maxBuffer` fails with
+ *   `ERR_CHILD_PROCESS_STDIO_MAXBUFFER`, which on a verbose npm install is
+ *   a long build, not a broken one;
+ * - npm giving up on the registry itself: it exits 1 and prints
+ *   `npm error code ETIMEDOUT`, which Node appends to the message while the
+ *   error code stays 1.
+ *
+ * Only the third names the timeout, so the message still has to be read for it
+ * — npm's own registry timeout has no other tell (#1685).
+ */
+function isInterruptedInstall(cause: unknown, message: string): boolean {
+  const code = errnoCode(cause);
+
+  if (code === 'ETIMEDOUT' || code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return true;
+
+  if (message.includes('ETIMEDOUT')) return true;
+
+  return KilledErrorSchema.safeParse(cause).success;
+}
+
 /**
  * Resolve the npm CLI belonging to the running Node. Bundled runtimes
  * (WorkBuddy/CodeBuddy) ship npm inside their install dir, and their hook
@@ -134,6 +162,170 @@ export function prefixFromEntryPath(entry: string, posix: boolean): { prefix: st
  */
 function resolveInstallPrefix(): { prefix: string; global: boolean } | null {
   return prefixFromEntryPath(fileURLToPath(import.meta.url), process.platform !== 'win32');
+}
+
+/** The one file the package cannot work without. */
+const CLI_ENTRY = path.join('dist', 'index.js');
+
+/**
+ * npm moves the installed package aside to `.<name>-<hash>` inside
+ * node_modules before it unpacks the new copy, and renames it back only once
+ * that copy is written. An install that dies in between — the 60 s timeout, or
+ * a running `teamai` holding the files on Windows — leaves the moved copy
+ * behind and nothing where the CLI was, which is how the `teamai` command
+ * disappears. The moved directory still holds the last version that worked, so
+ * put it back.
+ *
+ * Never deletes anything: a leftover from an even older npm stays where it is,
+ * and the most recent one is the one restored.
+ *
+ * npm creates the new `teamai-cli/` before it fetches the tarball, so a hard
+ * kill (TerminateProcess on Windows) leaves an *empty* directory where the
+ * package was — and nothing in it. That counts as missing here: it is moved
+ * aside, never deleted, and the previous copy comes back over it.
+ *
+ * Returns the directory that was moved back, or null when there was nothing to
+ * do.
+ */
+export function restoreInterruptedInstall(pkgDir: string): string | null {
+  // npm writes the tarball file by file and package.json tends to land first,
+  // so a manifest proves nothing: a kill after it leaves a "complete" package
+  // with no CLI in it. Only the entry means the copy is usable.
+  if (fs.existsSync(path.join(pkgDir, CLI_ENTRY))) return null;
+
+  if (fs.existsSync(pkgDir)) {
+    // Empty or half-written: step it aside so the previous copy can take the
+    // name. Renamed, not removed — a partial tree may hold something the user
+    // put there, and leaving it is cheaper than guessing.
+    try {
+      fs.renameSync(pkgDir, `${pkgDir}.incomplete-${Date.now()}`);
+    } catch {
+      return null; // held by a surviving process: cannot free the name
+    }
+  }
+
+  const parent = path.dirname(pkgDir);
+  const stagingPrefix = `.${path.basename(pkgDir)}-`;
+  const leftovers: { dir: string; mtime: number }[] = [];
+
+  try {
+    for (const name of fs.readdirSync(parent)) {
+      if (!name.startsWith(stagingPrefix)) continue;
+
+      const dir = path.join(parent, name);
+
+      try {
+        const stat = fs.statSync(dir);
+
+        if (stat.isDirectory()) leftovers.push({ dir, mtime: stat.mtimeMs });
+      } catch { /* gone between readdir and stat */ }
+    }
+  } catch {
+    return null; // no parent directory: nothing to restore from
+  }
+
+  leftovers.sort((a, b) => b.mtime - a.mtime);
+
+  for (const { dir } of leftovers) {
+    try {
+      fs.renameSync(dir, pkgDir);
+
+      return dir;
+    } catch { /* locked by a surviving process: an older copy beats none */ }
+  }
+
+  return null;
+}
+
+/**
+ * Put back the command shims npm moved aside with the package.
+ *
+ * npm renames `<prefix>/bin/teamai` to `bin/.teamai-<hash>` the same way it
+ * renames the package, and on Windows the `teamai.cmd` / `teamai.ps1` shims in
+ * the prefix get the same treatment. Restoring the package directory alone
+ * leaves the command gone, which is the half of the symptom a user notices.
+ *
+ * The prefix comes from the caller: on POSIX the package sits at
+ * `<prefix>/lib/node_modules/<pkg>`, so walking up from `pkgDir` lands on
+ * `<prefix>/lib` and misses `bin/`. Both shim locations are checked, because a
+ * Windows install with Git Bash on PATH gets the extensionless shim too.
+ *
+ * Returns the shim names that were put back.
+ */
+export function restoreInterruptedBins(pkgDir: string, prefix: string): string[] {
+  const names = binNames(pkgDir);
+  const restored: string[] = [];
+
+  for (const dir of [path.join(prefix, 'bin'), prefix]) {
+    for (const name of names) {
+      for (const ext of ['', '.cmd', '.ps1']) {
+        const target = `${name}${ext}`;
+        const movedAside = newestMovedAside(dir, `.${target}-`);
+
+        if (!movedAside) continue;
+
+        const destination = path.join(dir, target);
+
+        if (fs.existsSync(destination)) continue;
+
+        try {
+          fs.renameSync(movedAside, destination);
+          restored.push(target);
+        } catch { /* held by a surviving process: leave it */ }
+      }
+    }
+  }
+
+  return restored;
+}
+
+/** A manifest whose `bin` is the command name, or a map of name to entry. */
+const ManifestWithSingleBin = z.object({ name: z.string(), bin: z.string() });
+const ManifestWithBinMap = z.object({ bin: z.record(z.string(), z.string()) });
+
+/** Shims named in the restored manifest; `teamai` when it cannot be read. */
+function binNames(pkgDir: string): string[] {
+  try {
+    const raw: unknown = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
+    const single = ManifestWithSingleBin.safeParse(raw);
+
+    if (single.success) return [single.data.name];
+
+    const mapped = ManifestWithBinMap.safeParse(raw);
+
+    if (mapped.success) {
+      const names = Object.keys(mapped.data.bin);
+
+      if (names.length > 0) return names;
+    }
+  } catch { /* restored copy has no manifest: fall back to the package name */ }
+
+  return ['teamai'];
+}
+
+/** Newest file in `dir` whose name starts with `marker`, else null. */
+function newestMovedAside(dir: string, marker: string): string | null {
+  let newest: { file: string; mtime: number } | null = null;
+
+  try {
+    for (const entry of fs.readdirSync(dir)) {
+      if (!entry.startsWith(marker)) continue;
+
+      const file = path.join(dir, entry);
+
+      try {
+        const stat = fs.statSync(file);
+
+        if (stat.isFile() && (!newest || stat.mtimeMs > newest.mtime)) {
+          newest = { file, mtime: stat.mtimeMs };
+        }
+      } catch { /* gone between readdir and stat */ }
+    }
+  } catch {
+    return null; // no such directory in this prefix
+  }
+
+  return newest?.file ?? null;
 }
 
 /** `$VOLTA_HOME/tools/image/packages/<name>`, including the default `~/.volta` and `%LOCALAPPDATA%\\Volta` homes. */
@@ -955,6 +1147,9 @@ export async function doUpdate(runningScope: LocalConfig | null, options?: { for
   }
 
   const entry = fileURLToPath(import.meta.url);
+  // The directory the running CLI was installed into; npm is about to move it
+  // aside and put a new copy there.
+  const pkgDir = path.dirname(path.dirname(entry));
 
   if (isVoltaPackageImage(entry) || isVoltaPackageImage(target.prefix)) {
     // Volta's image looks like a POSIX global prefix (<image>/lib/node_modules),
@@ -1025,9 +1220,27 @@ export async function doUpdate(runningScope: LocalConfig | null, options?: { for
         `--prefix=${target.prefix}`,
         `--registry=${registry}`,
       ],
-      { timeout: INSTALL_TIMEOUT, windowsHide: true },
+      { timeout: INSTALL_TIMEOUT, windowsHide: true, maxBuffer: 16 * 1024 * 1024 },
     );
     log.success(`Updated teamai to v${result.latest}`);
+
+    // A zero exit does not prove the copy landed where the CLI runs from: npm
+    // writes the new version aside and renames it in at the end, so a detached
+    // install that outlived its parent can report success with the old copy
+    // still moved aside.
+    const restoredOnSuccess = restoreInterruptedInstall(pkgDir);
+    const binsOnSuccess = restoreInterruptedBins(pkgDir, target.prefix);
+
+    if (restoredOnSuccess) {
+      const message =
+        `npm reported success, but ${pkgDir} was missing: put the previous install back from ` +
+        `${path.basename(restoredOnSuccess)}` +
+        (binsOnSuccess.length > 0 ? ` and its command (${binsOnSuccess.join(', ')})` : '') +
+        '. Run "teamai update" again to retry.';
+
+      log.warn(message);
+      log.persist(message);
+    }
 
     const updatedEntry = resolveTeamaiEntryScript();
 
@@ -1074,14 +1287,29 @@ export async function doUpdate(runningScope: LocalConfig | null, options?: { for
 
     if (msg.includes('EACCES') || errnoCode(e) === 'EACCES') {
       message = 'Permission denied. Run "teamai update" manually with appropriate permissions.';
-    } else if (msg.includes('ETIMEDOUT') || msg.includes('timed out')) {
-      message = 'Update timed out. Try again later.';
+    } else if (isInterruptedInstall(e, msg)) {
+      message = 'Update was interrupted. Try again later.';
     } else {
       message = `Update failed: ${msg}. Run "teamai update" manually.`;
     }
 
     // Hooks discard stderr: without the file copy, a failed auto-update leaves
     // no trace anywhere — the one failure the reporter cannot hand over.
+    // The install may also have taken the CLI's own directory with it: npm
+    // renames the package aside first, so a failure in between leaves no
+    // `teamai` to run at all.
+    const restored = restoreInterruptedInstall(pkgDir);
+    const restoredBins = restoreInterruptedBins(pkgDir, target.prefix);
+
+    if (restored) {
+      message += ` Put the previous install back from ${path.basename(restored)}`;
+      message += restoredBins.length > 0
+        ? ` and its command (${restoredBins.join(', ')}).`
+        : '.';
+    } else if (!fs.existsSync(path.join(pkgDir, CLI_ENTRY))) {
+      message += ` ${pkgDir} is missing: reinstall with "npm install -g ${pkgName}".`;
+    }
+
     log.warn(message);
     log.persist(message);
 

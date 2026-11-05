@@ -586,7 +586,7 @@ steps:
     prompt: Fix the failing test.
 ```
 
-A step with `workspace: { clone: { commit, repo?, team } }` runs in a fresh clone of `commit` outside the checkout: its own git data, no remotes, hooks off. `team` names the team assets installed for it, under a home of its own: `{ treatment: none }`, or `{ revision, selection, treatment }` with `treatment` `pulled`, a ref, or `{ without: [<path>, ...] }`. `selection` holds `primaryRole`, `additionalRoles`, `projects`, `subscribedTags` and `excludedSkills` as your config names them, and `enabledAgents`, the tools the assets install for: by default the tool of the step that opens the clone, else your enabled agents. While `manifest/members.yaml` exists at `revision`, it decides your roles in the clone as it does in your checkout: a `primaryRole` or `additionalRoles` other than the ones it assigns you fails the clone with `clone_prepare_failed`. Leave them out; to run the step with a role's knowledge, also set `role` on it. teamai makes the clone offline, from the run's checkout or the commit cache; `repo` only names the cache, never a URL. A workflow step that opens a clone owns it for every `continue` step under it. Nothing in a clone is pushed or delivered. [Benchmarks](benchmarks.md) write these steps for you.
+A step with `workspace: { clone: { commit, repo?, team } }` runs in a fresh clone of `commit` outside the checkout: its own git data, no remotes, hooks off. `team` names the team assets installed for it, under a home of its own: `{ treatment: none }`, or `{ revision, selection, treatment }` with `treatment` `pulled`, a ref, or `{ without: [<path>, ...] }`, and `recall: true` to deploy the team's recall, which a clone otherwise leaves off — a key [benchmarks](benchmarks.md#arms-that-run-with-recall) set on an arm, and a workflow step that measures recall may set too. `selection` holds `primaryRole`, `additionalRoles`, `projects`, `subscribedTags` and `excludedSkills` as your config names them, and `enabledAgents`, the tools the assets install for: by default the tool of the step that opens the clone, else your enabled agents. While `manifest/members.yaml` exists at `revision`, it decides your roles in the clone as it does in your checkout: a `primaryRole` or `additionalRoles` other than the ones it assigns you fails the clone with `clone_prepare_failed`. Leave them out; to run the step with a role's knowledge, also set `role` on it. teamai makes the clone offline, from the run's checkout or the commit cache; `repo` only names the cache, never a URL. A workflow step that opens a clone owns it for every `continue` step under it. Nothing in a clone is pushed or delivered. [Benchmarks](benchmarks.md) write these steps for you.
 
 ### Run a step as a team role
 
@@ -916,7 +916,7 @@ workflows:
 
 `allow.network` filters declared step requests. Setup declares only environment keys in v1 and receives no network restriction from that setting. To guarantee that setup and steps cannot reach the network, use a driver and host that enforce it for every process.
 
-The value of each key declared in `env/secrets.yaml`, including one this machine takes from the environment as a CI job does, and of each environment variable whose name looks like a secret, is masked as `<REDACTED:KEY>` in the run file, the run records, every `teamai workflow` output, and the `result.json` the local driver keeps for each attempt. `start` refuses inputs that hold one with `invalid_inputs`, naming the key and never the value. To mask a value whose name does not look secret, such as `DATABASE_URL`, declare its key in `env/secrets.yaml`.
+The value of each key declared in `env/secrets.yaml`, including one this machine takes from the environment as a CI job does, and of each environment variable whose name looks like a secret, is masked as `<REDACTED:KEY>` in the run file, the run records, every `teamai workflow` output, and the `result.json` the local and skill drivers keep for each attempt. `start` refuses inputs that hold one with `invalid_inputs`, naming the key and never the value. To mask a value whose name does not look secret, such as `DATABASE_URL`, declare its key in `env/secrets.yaml`.
 
 A driver other than `local` declares what it can do in `driver.can` on each `next`:
 
@@ -1104,7 +1104,7 @@ A flag on `resume` replaces what the run remembers, a `--tools` name at a time, 
 | `--auto-approve` | keeps it; `--no-auto-approve` turns it off | starts without it |
 | `--sandbox` | keeps it | starts without it; the listing and `busy` name `--sandbox`, and `--next` skips the run |
 
-`retry` accepts a leased, failed, or cancelled step, a refused approve with an answer, or an answered choose. Retry a HITL request to change its answer; its old answer stays in pass history. It frees an old lease and starts a new pass at a new revision. The local driver stops a command it was running and starts the new pass only after that command has exited. It resets the steps that depend on or read that step, including loop waits and item `after` dependencies. When it reopens a run that ended, whose `$TEAMAI_RUN_DIR` is gone, a `workspace: { confined }` step among them also resets the steps it `needs`, and the steps those need, which write its directory. A HITL request among them that waits, or was answered and has not run, is asked again at a new pass. It reopens settled enclosing workflows, items, fan-out steps, and the run. A step whose pull request delivery failed keeps its pass, and only its delivery runs again. If the reopened run is still running, the result includes a `resume` command. Run it to continue locally, or let your driver poll `next`. Unanswered skips in each affected container are re-derived; manual cancellations outside it stay cancelled. An independent standing end or break prevents retry.
+`retry` accepts a leased, failed, or cancelled step, a refused approve with an answer, or an answered choose. Retry a HITL request to change its answer; its old answer stays in pass history. It frees an old lease and starts a new pass at a new revision. The local driver stops a command it was running and starts the new pass only after that command has exited. It resets the steps that depend on or read that step, including loop waits and item `after` dependencies. When it reopens a run that ended, whose `$TEAMAI_RUN_DIR` is gone, a `workspace: { confined }` step among them also resets the steps it `needs`, and the steps those need, which write its directory, and a step among them that reads, in a template and not only in `if`, another step's output holding a path inside that directory also resets that step. When that step is in a workflow around the retried step's, the `workflow` step that holds the retried step runs again after it. `workflow retry` prints every other step it runs again. A HITL request among them that waits, or was answered and has not run, is asked again at a new pass. It reopens settled enclosing workflows, items, fan-out steps, and the run. A step whose pull request delivery failed keeps its pass, and only its delivery runs again. If the reopened run is still running, the result includes a `resume` command. Run it to continue locally, or let your driver poll `next`. Unanswered skips in each affected container are re-derived; manual cancellations outside it stay cancelled. An independent standing end or break prevents retry.
 
 History stays in `passes` and the archive, so `length(steps.x.passes)` counts failed attempts too. Retrying a loop owner resets its iteration count. Retrying another step in its range keeps the owner's count. Retry keeps the top-level workflow's round count, so retry in its exhausted final round can fail `loop_exhausted` again.
 
@@ -1264,6 +1264,54 @@ A driver can leave the workspace and its git to TeamAI. `next <run> --prepare --
 
 To prepare an attempt the driver already leased, run `next <run> --prepare --attempt <attempt>`. It answers `wrong_attempt` when the run no longer leases that attempt to the driver. With `--adopt <dir>`, the attempt runs in a place the host made: a clean worktree of this repository on the lease's workspace branch, or detached at its start, as `git worktree add` makes it. A place that does not fit answers `adopt_mismatch`, and the attempt stays leased. TeamAI commits and pushes there as in its own worktree, and never removes the place.
 
+A prompt step's child lists every path it changed, relative to the place, on `changed` in `attempts/<attempt>/result.json`. A rename lists both paths. TeamAI commits those paths. A path git would commit that is missing from the list fails the step with `unreported_changes`: nothing is committed or pushed, and the file stays. That is also the failure when the step ran and reported a failure of its own. A failure from before the step ran, such as a model this session cannot run, stays that failure, and the file is still not committed. A file the preparation merge staged, and that the step left as the merge wrote it, is part of that merge. It does not have to be in the list.
+
+```json
+{"kind":"output","output":"Fixed the null check.","changed":["src/app.ts","src/legacy.ts"]}
+```
+
+`adopt` checks a clean tree. A host setup that writes afterwards is not in that list. The host files below are examples. This repository does not run them. Paseo runs `worktree.setup` from `paseo.json` when it creates the worktree. This one waits, then writes a file git does not ignore:
+
+```json
+{
+  "worktree": {
+    "setup": "sleep 2; echo host > .setup-out"
+  }
+}
+```
+
+T3 runs each `t3.json` script with `runOnWorktreeCreate` the same way:
+
+```json
+{
+  "scripts": [
+    {
+      "name": "Setup Worktree",
+      "command": "echo host > .setup-out",
+      "runOnWorktreeCreate": true
+    }
+  ]
+}
+```
+
+The step then fails:
+
+```text
+Step "fix" left .setup-out in /work/teamai-fix, which the step did not report changing, so nothing was committed or pushed. If your host's setup wrote it, make setup write only files git ignores, or wait for it to finish before adopt. Otherwise remove it, then retry the step.
+```
+
+An install into an ignored directory does not fail. With `node_modules/` in `.gitignore`, this Paseo setup leaves the install in the place and out of the commit:
+
+```json
+{
+  "worktree": {
+    "setup": "npm install"
+  }
+}
+```
+
+A command step has no `changed` list. If the place is already dirty when the command is about to start, the command does not run and the step fails the same way. The base agent files prepare put there are not that dirt: a path that still matches them is left out, the command runs, and finish puts the branch's copies back when the command left them unchanged. A file the command itself writes during the run is still committed. Wait for the host setup to finish before adopt, or make it write only ignored files. A report sent through the CLI, with no child `result.json`, still commits the dirty tree. The skill driver is what supplies the list.
+
 What TeamAI records to prepare an attempt stays on this machine: paths and file fingerprints, with no prompt, env value, or graph.
 
 ## Clone workspaces in your own driver
@@ -1293,7 +1341,7 @@ $ teamai workflow report r245b… --json '{"attempt":"afd63…","revision":2,"ou
 {"data":{"accepted":true,"revision":3,"step":{"id":"judge","status":"succeeded","outcome":"success"}}}
 ```
 
-A step [confined to a directory](workflow.md#a-prompt-confined-to-a-directory) is leased only to a driver with a `can.confined` offer at its level or above. Its lease carries `confined`: `dir`, `level`, `tools`, the tools of the offers that reach the level in their order with `prefer` first, and `schema` when `confined.json` names one. A step whose model none of those tools resolves on this machine waits, with `wait.held[].missing` naming `model`, as one no offer reaches names `confined`.
+A step [confined to a directory](workflow.md#a-prompt-confined-to-a-directory) is leased only to a driver with a `can.confined` offer at its level or above. Its lease carries `confined`: `dir`, `level`, `tools`, the tools of the offers that reach the level in their order with those `prefer` names first, in its order, and `schema` when `confined.json` names one. A step whose model none of those tools resolves on this machine waits, with `wait.held[].missing` naming `model`, as one no offer reaches names `confined`.
 
 The driver runs `lease.prompt` on the first of `tools` that resolves `lease.model`, with `dir` as the tool's working directory and only readable root, none of the team's env, and no session kept. It reports the reply as `outputs`, which TeamAI checks against the step's `output`, and `confined` as that run measured it: `tool`, `isolation`, `access`, and `model`, `effort` and `usage` when the tool reported them. A driver that finds no tool to run reports `outcome: "released"`. `confinedConformanceScenarios` in `src/workflow/conformance/confined.ts` checks the leasing rules.
 

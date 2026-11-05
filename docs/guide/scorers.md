@@ -30,6 +30,7 @@ Judge whether the change does what the step asked. Read the diff and the session
 | `passingScore` | A label passes when its score is at or above this. |
 | `samplingRate`, `model`, `isolation` | Optional. Percent of passes judged, 0 to 100, default 25. The judge's model: a team [model alias](sharing.md#model-aliases), resolved per judge tool, or a model name, which goes unchanged to the first judge tool; default the tool's. `verified` or `best-effort`. |
 | `sessions` | Optional. `true`: the scorer also judges [finished sessions](#finished-sessions). |
+| `tool` | Optional. The judge tool to prefer, such as `codex`. When the driver that leases the judge offers it, it judges; else the tool the judged work ran in, else the driver's first tool. A name teamai does not know is warned about, not refused. |
 | `stages` | Optional. Which [stages](#score-what-a-run-delivered) may decide the scorer before its judge: some of `check`, `ci` and `protected`. Default all three. |
 
 The text after the frontmatter is the judge's prompt. `teamai pull` caches valid scorers, which `teamai status` lists, and warns about the rest. `teamai review --branch` fails on a malformed scorer, on a model alias the branch's `models/aliases.yaml` maps for no tool, on any file in `scorers/` other than `<name>.md`, `<namespace>/<name>.md`, `scoring.yaml` and `README.md`, on a `scoring.yaml` with a key or value it does not know, and on a credential or internal address in any file there, as it does for rules.
@@ -251,7 +252,7 @@ $ teamai score --run r5863… --scorer review-quality                           
 $ teamai score --run r3f9… --step review --pass 2 --scorer review-quality --driver none   # any driver's workflow next takes it
 ```
 
-`--run`, `--session` or `--team-session` with `--scorer` starts [`teamai-score`](#the-teamai-score-workflow) for that pass or session on the local driver, and prints the labels it wrote. `--driver none` only starts the run, for any driver's `workflow next`; it replaces `--queue`. `--step` is optional when one step of the run with a succeeded pass lists the scorer. Otherwise the error names the steps to pick from. Sampling does not apply, and judge work that failed or expired opens again. `--run` reads each scorer at the team commit the run started from, with the changes the checkout had past it, so a rubric edited during the run does not change the label; a session takes any scorer `teamai pull` cached, with its current one. An unknown run, step, pass or scorer fails, lists the ones that exist, and starts no run.
+`--run`, `--session` or `--team-session` with `--scorer` starts [`teamai-score`](#the-teamai-score-workflow) for that pass or session on the driver [`workflows.driver`](reference.md#member-settings) names, else on the local driver, and prints the labels it wrote. `--driver none` only starts the run, for any driver's `workflow next`; it replaces `--queue`. For a driver this machine does not run, it only starts the run, which waits for that driver, and prints `<run> waits for driver <name>, which this machine does not run. To drive it here: teamai workflow resume <run> --driver local`. `--step` is optional when one step of the run with a succeeded pass lists the scorer. Otherwise the error names the steps to pick from. Sampling does not apply, and judge work that failed or expired opens again. `--run` reads each scorer at the team commit the run started from, with the changes the checkout had past it, so a rubric edited during the run does not change the label; a session takes any scorer `teamai pull` cached, with its current one. An unknown run, step, pass or scorer fails, lists the ones that exist, and starts no run.
 
 A scorer left without a label makes the command exit 1 with its code, and `labels` lists what the others got:
 
@@ -341,10 +342,10 @@ A CI failure, as `teamai score --run r3f9… --scorer delivered` publishes it:
 {"scorer":"delivered","label":"partial","score":0.5,"passed":false,"source":"workflow",
  "subject":{"runId":"r3f9…","step":"change","pass":1},"decidedBy":"ci",
  "evidenceHash":"sha256:8ddbddc64a7180bc866ce3fc0da3e5ad940854e7855a51b0318851f932737ba1",
- "judge":{"kind":"model","tool":"claude",…},…}
+ "judge":{"kind":"stage"},…}
 ```
 
-`evidenceHash` identifies the evidence the label read. Two labels of one pass with the same hash read the same work, so if their labels differ, the rubric or the judge changed, not the work. What the stage found (the check's exit code, the CI result) is kept only in the local reasoning file the command prints. The label has no `usage`, since no judge ran.
+`evidenceHash` identifies the evidence the label read. Two labels of one pass with the same hash read the same work, so if their labels differ, the rubric or the judge changed, not the work. What the stage found (the check's exit code, the CI result) is kept only in the local reasoning file the command prints. Its judge is `{"kind":"stage"}`: no judge ran, so the label names no judge tool and has no `usage`. Labels earlier releases wrote name the judge that would have run, with `kind: model`, and read as decided by the stage just the same.
 
 A check that cannot run, such as a command this machine does not have or one that times out, writes no label. Fix the check, then score the pass again:
 
@@ -526,15 +527,6 @@ daily_limit: 10                                  # per data home: on a fresh CI 
 | `ask` | When the friction reminder offers [`teamai-share-learnings`](workflow.md#teamai-share-learnings-and-teamai-share-session), it proposes the scorers that sample the session, and they judge it once the person confirms. | Acts as `off`, since nobody is there to answer. |
 | `auto` | A session is judged once nothing has happened in it for six hours, by the [`teamai-finished-sessions`](#teamai-finished-sessions) run a session start begins. | A session is judged when `teamai score --drain` runs, before the job ends. The default. |
 
-`skill_routing` turns on the routing questions of `#1469` for the sessions `sessions` already judges, off by default:
-
-```yaml
-# scorers/scoring.yaml, or scorers/<namespace>/scoring.yaml
-skill_routing: true
-```
-
-Each finished session then gets one generated question per team skill its own captures delivered — `teamai:routing:<skill>` for a root skill, `teamai:routing:<namespace>:<skill>` for a namespaced one — judged by the same rubric whatever the skill's description says: fit (loaded, and the session needed it) and idle (not loaded, and it did not) pass, extra (loaded where it was not needed) and missed (not loaded where it was) fail. A skill whose delivery record cannot tell its namespace gets no question: judging it could judge another skill of the same name. The questions are never sampled, always share one judge launch however many there are, and count toward the same `daily_limit`; with `batch` a session still costs one launch. The names resolve on demand too, whatever `skill_routing` says — `teamai score --session <id> --scorer teamai:routing:<namespace>:<skill>` — but only for a skill in that session's `skills.available`, else `scorer_not_found`. `teamai-finished-sessions` lists them for each finished session, and `teamai-score`'s `plan` step puts them in one group, which the team scorers join only under `batch`.
-
 Each mode resolves on its own, from the first of these that sets it: a member's `scoring.sessions` in `config.yaml`, the active namespaces' `scoring.yaml` files, the root `scorers/scoring.yaml`, the default. When two active namespaces disagree, the most restrictive policy wins (`off`, then `ask`, then `auto`), and so does the lowest `daily_limit`. A partial mapping such as `{ attended: ask }` leaves the other mode to the next level:
 
 ```yaml
@@ -580,6 +572,97 @@ The detached run uses the tool's home that `teamai init` recorded, such as a mov
 
 A teamai older than this one rejects a scorer with `sessions: true`, so update teamai on every member's machine before the team adds one. An older teamai that takes judge work on your machine, such as a driver's own copy, removes the rubrics of session leases, so update every copy there before you turn on `scoring.sessions`.
 
+#### Skill routing
+
+Routing questions ask whether each team skill loaded where it should, and only there. Turn them on for the sessions `sessions` already judges. They are off by default:
+
+```yaml
+# scorers/scoring.yaml
+sessions: true
+skill_routing: true
+```
+
+Suppose a session asked for a review. It was delivered the root skill `review-notes` and the skill `release` from the `ops` skills namespace, and it loaded `review-notes`. Its `evidence.json` lists both skills:
+
+```json
+{
+  "subject": { "platform": "claude-code", "sessionId": "7c1e…" },
+  "kind": "session",
+  "gaps": [],
+  "skills": {
+    "available": [
+      { "name": "release", "namespace": "ops", "description": "Cut an npm release: bump, changelog, tag, publish. Use when asked to release or publish a version." },
+      { "name": "review-notes", "description": "Write review notes for a PR. Use when asked to review a branch or a PR." }
+    ],
+    "used": ["review-notes"]
+  }
+}
+```
+
+The session gets one generated question per skill in `skills.available`: `teamai:routing:<skill>` for a root skill and `teamai:routing:<namespace>:<skill>` for a namespaced one. A skill marked `namespaceUnknown` gets no question, because it could be confused with another skill of the same name. The questions are never sampled. They share one judge launch however many there are, and count toward `daily_limit`. Under `batch: true`, the team's session scorers that ask for the same model and tool join that launch too. The names also resolve on demand, whatever `skill_routing` says, but only for a skill in that session's `skills.available`; any other name gives `scorer_not_found`:
+
+```console
+$ teamai score --session 7c1e… --scorer teamai:routing:ops:release --scorer teamai:routing:review-notes
+ℹ teamai:routing:ops:release: idle (score 1, passed). Reasoning: ~/.teamai/scores/reasoning/4b1d….md
+ℹ teamai:routing:review-notes: fit (score 1, passed). Reasoning: ~/.teamai/scores/reasoning/8e07….md
+```
+
+After a few weeks, the [dashboard](dashboard.md)'s labels by value count each skill:
+
+```text
+teamai:routing:ops:release · session · 30 days
+label    score   labels
+fit      1       31
+idle     1       112
+extra    0       6
+missed   0       9
+```
+
+Precision and recall come from those counts:
+
+```text
+precision(ops:release) ≈ 31 / (31 + 6) = 84%   loaded where it was not needed 6 times
+recall(ops:release)    ≈ 31 / (31 + 9) = 78%   not loaded where it was needed 9 times
+```
+
+Every skill gets the same rubric, with only the skill's name, and its namespace, filled in. Rewriting a skill's description leaves the scorer's measurement unchanged, so the counts from before and after the change can be compared:
+
+```text
+fit     1  <skill> is in skills.used, and the session needed what its description says.
+idle    1  <skill> is not in skills.used, and the session did not need what its description says, or another skill or the agent's own steps did it.
+extra   0  <skill> is in skills.used, and the session did not need what its description says.
+missed  0  The session needed what the description of <skill> says, <skill> is not in skills.used, and nothing else did it.
+Judge only the team skill <skill>, against its entry in skills.available in evidence.json.
+```
+
+An active scorers namespace's `scoring.yaml` overrides the root file's `skill_routing`, and one that sets `false` turns routing off for its members:
+
+```yaml
+# scorers/ops/scoring.yaml
+skill_routing: false
+```
+
+To use your own rubric instead, leave `skill_routing` off and write one scorer per skill. This one adds an `unavailable` value for sessions that were not delivered `release`:
+
+`scorers/ops/routing-release.md`:
+
+```markdown
+---
+labels:
+  - { value: fit, score: 1, description: "release is in skills.used, and the session needed it." }
+  - { value: idle, score: 1, description: "release is in skills.available, is not in skills.used, and the session did not need it, or another skill or the agent's own steps did it." }
+  - { value: unavailable, score: 1, description: "release is not in skills.available." }
+  - { value: extra, score: 0, description: "release is in skills.used, and the session did not need it." }
+  - { value: missed, score: 0, description: "The session needed what the description of release says, release is not in skills.used, and nothing else did it." }
+passingScore: 1
+samplingRate: 100
+sessions: true
+---
+Judge only the team skill `release`, against its entry in `skills.available` in `evidence.json`.
+```
+
+With [`batch: true`](#batching), one judge launch answers all of a session's scorers that ask for the same model and tool. Each scorer samples sessions on its own, so ten per-skill scorers at 25% still reach about 94% of sessions while getting about a quarter of the answers. At 100%, the same launches answer every scorer. To spend less, lower `daily_limit` instead of `samplingRate`.
+
 ### teamai-finished-sessions
 
 ```text
@@ -621,7 +704,7 @@ $ teamai score --drain
 Every unattended driver ends with `teamai score --drain`. The local driver runs it at the end of an unattended run, unless publishing and scoring of unattended sessions are both `off`, or the run is a `teamai-finished-sessions` run. The skill driver, T3, Paseo and a CI script run it as their last step. It works in this order:
 
 1. In unattended mode, every session this data home captured as unattended counts as finished, the calling session included. Attended sessions keep the six-hour rule.
-2. It starts a [`teamai-finished-sessions`](#teamai-finished-sessions) run here, as a session start does, and drives it on the local driver. The run archives the finished sessions with `publish: auto` for their mode and judges the sampled ones the policies allow, within `daily_limit`. It starts `teamai-score` again for each pass and session whose judging lapsed, for each `start: workflow` pass its run left unscored, and for the open passes and sessions the upgrade carried over from judge attempts, except a pass whose run last changed more than 14 days ago. A run already working on this data home is left to it, and the drain says so: run the drain again once it ends.
+2. It starts a [`teamai-finished-sessions`](#teamai-finished-sessions) run here, as a session start does, and drives it on the driver `workflows.driver` names, else on the local driver. A run for a driver this machine does not run waits for it, and the drain says how to drive it here. The run archives the finished sessions with `publish: auto` for their mode and judges the sampled ones the policies allow, within `daily_limit`. It starts `teamai-score` again for each pass and session whose judging lapsed, for each `start: workflow` pass its run left unscored, and for the open passes and sessions the upgrade carried over from judge attempts, except a pass whose run last changed more than 14 days ago. A run already working on this data home is left to it, and the drain says so: run the drain again once it ends.
 3. It publishes every pending label, and what a [`deliver: publish`](workflow.md#publish-to-a-data-branch) step left pending on a data branch, as `score --push` does, and the workflow run records a run could not publish, as `teamai pull` does.
 4. With `publish: auto` for the current mode, it archives on `teamai-reports`, scrubbed, the step sessions of the runs driven here that are not archived yet. A step session it cannot archive from here, because teamai reads no sessions from its tool or this machine cannot read it, is listed once as skipped with the reason, and never tried again. The other step sessions of that run are still archived. The trial sessions of a [benchmark](benchmarks.md) run stay on the machine that ran it.
 5. It reports usage to `stats/<member>.yaml`, as `teamai pull` does, so the counts of an ephemeral runner reach the team.
@@ -672,7 +755,7 @@ A team `workflows/teamai-score.yaml` replaces teamai's for whoever receives it. 
         - id: judge
           prompt: |
             Judge this change for our team, strictly. The rubric is in {{ steps.evidence.outputs.rubric }}.
-            Answer with the schema in {{ steps.evidence.outputs.schema }}.
+            Reply with {"answer": <the answer>}, where the answer matches the schema in {{ steps.evidence.outputs.schema }}.
 ```
 
 Pull refuses a file that changes what a label means, and teamai's default runs instead:
@@ -754,7 +837,7 @@ passingScore: 1
 Judge whether the tests in the diff cover what the change does.
 ```
 
-The scorers of one pass that resolve to the same tool and model share one judge step, one evidence directory and one prompt, and the answer has one label per scorer:
+The scorers of one pass that ask for the same `model` and `tool` and take the same stages share one judge step, one evidence directory and one prompt, and the answer has one label per scorer. The judge tool is chosen when the driver leases the step, not by what this machine has installed:
 
 ```json
 {"answer":{"review-quality":{"label":"good","reasoning":"…"},"test-coverage":{"label":"thin","reasoning":"…"}}}

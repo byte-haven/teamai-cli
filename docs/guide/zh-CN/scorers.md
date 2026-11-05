@@ -30,6 +30,7 @@ Judge whether the change does what the step asked. Read the diff and the session
 | `passingScore` | 标签分数不低于它即为通过。 |
 | `samplingRate`、`model`、`isolation` | 可选。被评判的步骤执行比例，0 到 100，默认 25。评审者的模型：团队[模型别名](sharing.md#模型别名)，按评审工具分别解析；或模型名，原样交给第一个评审工具。默认用工具自己的模型。`verified` 或 `best-effort`。 |
 | `sessions` | 可选。`true`：评分器也评判[已结束的会话](#已结束的会话)。 |
+| `tool` | 可选。优先使用的评审工具，例如 `codex`。租用评审步骤的驱动提供它时由它评审；否则用被评判工作所用的工具，再否则用驱动的第一个工具。teamai 不认识的名称只给出警告，不会被拒绝。 |
 | `stages` | 可选。哪些[阶段](#为交付的工作评分)可以在评审者之前为该评分器做出判定：`check`、`ci`、`protected` 中的若干个。默认三个都用。 |
 
 frontmatter 之后的文本是评审者的提示词。`teamai pull` 缓存有效的评分器（`teamai status` 会列出它们），并对其余文件给出警告。`teamai review --branch` 遇到格式错误的评分器、分支的 `models/aliases.yaml` 没有为任何工具映射的模型别名、`scorers/` 里除 `<name>.md`、`<namespace>/<name>.md`、`scoring.yaml` 和 `README.md` 以外的文件、含有它不认识的键或值的 `scoring.yaml`，或其中任何文件含有凭据或内网地址时会失败，与规则的检查相同。
@@ -251,7 +252,7 @@ $ teamai score --run r5863… --scorer review-quality                           
 $ teamai score --run r3f9… --step review --pass 2 --scorer review-quality --driver none   # 交给任意 driver 的 workflow next
 ```
 
-`--run`、`--session` 或 `--team-session` 加上 `--scorer`，会在本地 driver 上为该执行轮次或会话启动 [`teamai-score`](#teamai-score-工作流)，并输出它写入的标签。`--driver none` 只启动运行，交给任意 driver 的 `workflow next`；它取代了 `--queue`。运行中只有一个有成功执行的步骤列出该评分器时，`--step` 可以省略；否则错误会列出可选的步骤。不应用抽样，失败或过期的评审任务会重新打开。`--run` 在运行开始时的团队提交读取每个评分器，并带上检出当时在该提交之后的改动，因此运行期间修改的评分标准不会改变标签；会话接受 `teamai pull` 缓存的任意评分器，使用当前版本。未知的运行、步骤、执行轮次或评分器会失败，列出存在的值，且不启动运行。
+`--run`、`--session` 或 `--team-session` 加上 `--scorer`，会在 [`workflows.driver`](reference.md#成员设置) 指定的 driver 上（未指定则在本地 driver 上）为该执行轮次或会话启动 [`teamai-score`](#teamai-score-工作流)，并输出它写入的标签。`--driver none` 只启动运行，交给任意 driver 的 `workflow next`；它取代了 `--queue`。指定的 driver 本机不运行时，只启动运行，让它等待该 driver，并输出 `<run> waits for driver <name>, which this machine does not run. To drive it here: teamai workflow resume <run> --driver local`。运行中只有一个有成功执行的步骤列出该评分器时，`--step` 可以省略；否则错误会列出可选的步骤。不应用抽样，失败或过期的评审任务会重新打开。`--run` 在运行开始时的团队提交读取每个评分器，并带上检出当时在该提交之后的改动，因此运行期间修改的评分标准不会改变标签；会话接受 `teamai pull` 缓存的任意评分器，使用当前版本。未知的运行、步骤、执行轮次或评分器会失败，列出存在的值，且不启动运行。
 
 有评分器没有得到标签时，命令以退出码 1 结束并给出它的代码，`labels` 列出其他评分器得到的标签：
 
@@ -341,10 +342,10 @@ Judge whether the change is easy to read.
 {"scorer":"delivered","label":"partial","score":0.5,"passed":false,"source":"workflow",
  "subject":{"runId":"r3f9…","step":"change","pass":1},"decidedBy":"ci",
  "evidenceHash":"sha256:8ddbddc64a7180bc866ce3fc0da3e5ad940854e7855a51b0318851f932737ba1",
- "judge":{"kind":"model","tool":"claude",…},…}
+ "judge":{"kind":"stage"},…}
 ```
 
-`evidenceHash` 标识标签读取的证据。同一轮执行的两个标签哈希相同，说明读取的是同一份工作；如果标签不同，变化的是评分标准或评审者，而不是工作。阶段发现的内容（检查的退出码、CI 结果）只保存在命令输出中指明的本地 reasoning 文件里。由于没有评审者运行，标签没有 `usage`。
+`evidenceHash` 标识标签读取的证据。同一轮执行的两个标签哈希相同，说明读取的是同一份工作；如果标签不同，变化的是评分标准或评审者，而不是工作。阶段发现的内容（检查的退出码、CI 结果）只保存在命令输出中指明的本地 reasoning 文件里。它的 judge 是 `{"kind":"stage"}`：没有评审者运行，因此标签不记录评审工具，也没有 `usage`。早期版本写入的标签以 `kind: model` 记录本应运行的评审者，同样按阶段判定读取。
 
 无法运行的检查（例如本机没有该命令，或运行超时）不写入标签。修复检查后，再次为该轮评分：
 
@@ -526,15 +527,6 @@ daily_limit: 10                                  # 按数据目录计数：在�
 | `ask` | 摩擦提醒提供 [`teamai-share-learnings`](workflow.md#teamai-share-learnings-和-teamai-share-session) 时，它提议抽样选中该会话的评分器，成员确认后由它们评判。 | 等同于 `off`，因为没有人回答。 |
 | `auto` | 会话六小时没有任何活动后，由会话启动时开始的 [`teamai-finished-sessions`](#teamai-finished-sessions) 运行评判。 | 在任务结束前运行 `teamai score --drain` 时评判。默认值。 |
 
-`skill_routing` 为 `sessions` 已经在评判的会话开启 #1469 的路由问题，默认关闭：
-
-```yaml
-# scorers/scoring.yaml，或 scorers/<namespace>/scoring.yaml
-skill_routing: true
-```
-
-每个完结的会话随后按它自己的 captures 交付过的团队技能各生成一个问题——根技能是 `teamai:routing:<skill>`，带命名空间的是 `teamai:routing:<namespace>:<skill>`——无论技能描述写什么，都由同一份评分规则评判：fit（加载了，且会话需要它）和 idle（没加载，且会话不需要）通过，extra（加载了但不需要）和 missed（需要但没加载）不通过。交付记录说不出命名空间的技能没有问题：评判它可能评到同名的另一个技能。这些问题从不抽样，无论多少个都共用一次评审调用，计入同一个 `daily_limit`；开着 `batch` 时一个会话仍只花一次调用。这些名字也可以按需解析，不受 `skill_routing` 影响——`teamai score --session <id> --scorer teamai:routing:<namespace>:<skill>`——但只对出现在该会话 `skills.available` 里的技能有效，否则 `scorer_not_found`。`teamai-finished-sessions` 会为每个完结的会话列出这些问题，`teamai-score` 的 `plan` 步骤把它们放进同一组，只有开着 `batch` 时团队评分器才加入这一组。
-
 每种模式单独解析，取下面第一个设置了它的位置：成员 `config.yaml` 中的 `scoring.sessions`、生效命名空间的 `scoring.yaml`、根目录的 `scorers/scoring.yaml`、默认值。两个生效命名空间不一致时，最严格的策略生效（`off`，其次 `ask`，最后 `auto`），`daily_limit` 也取最低值。只写一种模式的映射（例如 `{ attended: ask }`）会把另一种模式留给下一级：
 
 ```yaml
@@ -580,6 +572,97 @@ Session judging: attended auto, set by scorers/scoring.yaml sessions; unattended
 
 比当前版本更旧的 teamai 会拒绝带有 `sessions: true` 的评分器，因此团队添加这样的评分器之前，请先在每位成员的机器上更新 teamai。在你的机器上领取评审工作的旧版 teamai（例如某个驱动自带的副本）会删除会话租约的评分标准，因此开启 `scoring.sessions` 之前，请先更新机器上的每一份 teamai。
 
+#### 技能路由
+
+路由问题判断每个团队技能是否在该加载时加载、且只在那时加载。它默认关闭，为 `sessions` 已经在评判的会话开启：
+
+```yaml
+# scorers/scoring.yaml
+sessions: true
+skill_routing: true
+```
+
+例如一个要求做评审的会话，它得到了根技能 `review-notes` 和 `ops` 技能命名空间中的 `release`，加载了 `review-notes`。它的 `evidence.json` 列出这两个技能：
+
+```json
+{
+  "subject": { "platform": "claude-code", "sessionId": "7c1e…" },
+  "kind": "session",
+  "gaps": [],
+  "skills": {
+    "available": [
+      { "name": "release", "namespace": "ops", "description": "Cut an npm release: bump, changelog, tag, publish. Use when asked to release or publish a version." },
+      { "name": "review-notes", "description": "Write review notes for a PR. Use when asked to review a branch or a PR." }
+    ],
+    "used": ["review-notes"]
+  }
+}
+```
+
+会话为 `skills.available` 中的每个技能各生成一个问题：根技能是 `teamai:routing:<skill>`，带命名空间的是 `teamai:routing:<namespace>:<skill>`。标记为 `namespaceUnknown` 的技能没有问题，因为它可能和同名的另一个技能混淆。这些问题从不抽样，无论多少个都共用一次评审调用，并计入 `daily_limit`。设置 `batch: true` 时，团队中要求同一模型和工具的会话评分器也加入这次调用。这些名字也可以按需解析，不受 `skill_routing` 影响，但只对该会话 `skills.available` 中的技能有效；其他名字会得到 `scorer_not_found`：
+
+```console
+$ teamai score --session 7c1e… --scorer teamai:routing:ops:release --scorer teamai:routing:review-notes
+ℹ teamai:routing:ops:release: idle (score 1, passed). Reasoning: ~/.teamai/scores/reasoning/4b1d….md
+ℹ teamai:routing:review-notes: fit (score 1, passed). Reasoning: ~/.teamai/scores/reasoning/8e07….md
+```
+
+几周后，[看板](dashboard.md)按取值统计标签，得出每个技能的计数：
+
+```text
+teamai:routing:ops:release · session · 30 days
+label    score   labels
+fit      1       31
+idle     1       112
+extra    0       6
+missed   0       9
+```
+
+由这些计数可以算出精确率和召回率：
+
+```text
+precision(ops:release) ≈ 31 / (31 + 6) = 84%   不需要时加载了 6 次
+recall(ops:release)    ≈ 31 / (31 + 9) = 78%   需要时没有加载 9 次
+```
+
+每个技能都用同一份评分标准，只填入技能名和它的命名空间。改写技能描述不会改变评分器的度量，所以改写前后的计数可以直接比较：
+
+```text
+fit     1  <skill> is in skills.used, and the session needed what its description says.
+idle    1  <skill> is not in skills.used, and the session did not need what its description says, or another skill or the agent's own steps did it.
+extra   0  <skill> is in skills.used, and the session did not need what its description says.
+missed  0  The session needed what the description of <skill> says, <skill> is not in skills.used, and nothing else did it.
+Judge only the team skill <skill>, against its entry in skills.available in evidence.json.
+```
+
+生效的评分器命名空间的 `scoring.yaml` 会覆盖根文件的 `skill_routing`，设为 `false` 时为它的成员关闭路由问题：
+
+```yaml
+# scorers/ops/scoring.yaml
+skill_routing: false
+```
+
+想用自己的评分标准，就保持 `skill_routing` 关闭，为每个技能写一个评分器。下面这个评分器为没有得到 `release` 的会话加了一个 `unavailable` 取值：
+
+`scorers/ops/routing-release.md`：
+
+```markdown
+---
+labels:
+  - { value: fit, score: 1, description: "release is in skills.used, and the session needed it." }
+  - { value: idle, score: 1, description: "release is in skills.available, is not in skills.used, and the session did not need it, or another skill or the agent's own steps did it." }
+  - { value: unavailable, score: 1, description: "release is not in skills.available." }
+  - { value: extra, score: 0, description: "release is in skills.used, and the session did not need it." }
+  - { value: missed, score: 0, description: "The session needed what the description of release says, release is not in skills.used, and nothing else did it." }
+passingScore: 1
+samplingRate: 100
+sessions: true
+---
+Judge only the team skill `release`, against its entry in `skills.available` in `evidence.json`.
+```
+
+设置 [`batch: true`](#批量评审) 后，一次评审调用回答一个会话中要求同一模型和工具的所有评分器。每个评分器各自抽样会话，所以十个按技能、抽样率 25% 的评分器仍会覆盖约 94% 的会话，而只得到约四分之一的回答。抽样率为 100% 时，同样的调用会回答每个评分器。想少花一些，就调低 `daily_limit`，而不是 `samplingRate`。
+
 ### teamai-finished-sessions
 
 ```text
@@ -621,7 +704,7 @@ $ teamai score --drain
 每个无人值守的 driver 都以 `teamai score --drain` 结束。本地驱动在无人值守运行结束时自动执行它，除非无人值守会话的发布和评判都设为 `off`，或该运行本身是 `teamai-finished-sessions` 运行。skill 驱动、T3、Paseo 和 CI 脚本把它作为最后一步执行。它按以下顺序工作：
 
 1. 在无人值守模式下，本数据目录记录为无人值守的每个已捕获会话都算已结束，包括调用它的会话。有人值守的会话仍按六小时规则。
-2. 像会话启动那样在这里启动一次 [`teamai-finished-sessions`](#teamai-finished-sessions) 运行，并用本地驱动驱动它。该运行在会话所属模式的 `publish` 为 `auto` 时归档已结束的会话，并在 `daily_limit` 内评判策略允许的抽样会话。它为评审过期的每个 pass 和会话、运行未评分的每个 `start: workflow` pass，以及升级时从评审尝试带过来的未完成 pass 和会话重新启动 `teamai-score`，但运行最后一次变更已超过 14 天的 pass 除外。已在处理该数据目录的运行会被留给它，drain 会说明这一点：等它结束后再运行一次 drain。
+2. 像会话启动那样在这里启动一次 [`teamai-finished-sessions`](#teamai-finished-sessions) 运行，并用 `workflows.driver` 指定的驱动（未指定则用本地驱动）驱动它。指定的驱动本机不运行时，运行会等待该驱动，drain 会说明如何在本机驱动它。该运行在会话所属模式的 `publish` 为 `auto` 时归档已结束的会话，并在 `daily_limit` 内评判策略允许的抽样会话。它为评审过期的每个 pass 和会话、运行未评分的每个 `start: workflow` pass，以及升级时从评审尝试带过来的未完成 pass 和会话重新启动 `teamai-score`，但运行最后一次变更已超过 14 天的 pass 除外。已在处理该数据目录的运行会被留给它，drain 会说明这一点：等它结束后再运行一次 drain。
 3. 像 `score --push` 一样发布每个待发布的标签，以及 [`deliver: publish`](workflow.md#发布到数据分支) 步骤留在数据分支上待发布的内容，并像 `teamai pull` 一样发布运行当时没能发布的工作流运行记录。
 4. 当前模式的 `publish` 为 `auto` 时，把在这里驱动的运行中尚未归档的步骤会话，脱敏后归档到 `teamai-reports`。无法从这里归档的步骤会话（teamai 读不到其工具的会话，或本机读不到这个会话）只列出一次已跳过及原因，之后不再重试。该运行的其他步骤会话照常归档。[基准测试](benchmarks.md)运行的 trial 会话留在运行它的机器上。
 5. 像 `teamai pull` 一样把用量上报到 `stats/<member>.yaml`，让临时 runner 的计数到达团队。
@@ -672,7 +755,7 @@ score          每组一次：
         - id: judge
           prompt: |
             Judge this change for our team, strictly. The rubric is in {{ steps.evidence.outputs.rubric }}.
-            Answer with the schema in {{ steps.evidence.outputs.schema }}.
+            Reply with {"answer": <the answer>}, where the answer matches the schema in {{ steps.evidence.outputs.schema }}.
 ```
 
 pull 拒绝改变标签含义的文件，改为运行 teamai 的默认版本：
@@ -754,7 +837,7 @@ passingScore: 1
 Judge whether the tests in the diff cover what the change does.
 ```
 
-同一轮中解析到相同工具和模型的评分器共用一个评审步骤、一个证据目录和一个提示，答案为每个评分器给出一个标签：
+同一轮中请求相同 `model` 和 `tool` 且经过相同阶段的评分器共用一个评审步骤、一个证据目录和一个提示，答案为每个评分器给出一个标签。评审工具在驱动程序租用该步骤时选定，而不取决于本机安装了什么：
 
 ```json
 {"answer":{"review-quality":{"label":"good","reasoning":"…"},"test-coverage":{"label":"thin","reasoning":"…"}}}
