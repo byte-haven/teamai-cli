@@ -237,9 +237,20 @@ shell 获得其启动目录的团队环境变量，因此同时打开的多个�
 | 事件 | 做什么 |
 |------|--------|
 | `SessionStart` | 拉取团队资源，并记下会话开始 |
-| `PostToolUse` | 记录 skill 使用 |
+| `PostToolUse` | 记录 skill 使用。recall 开着时，`TodoWrite` 调用之后提醒 agent 用 `teamai-recall` |
 | `UserPromptSubmit` | 记录输入 |
 | `Stop` | 检查 CLI 更新，并记下会话结束 |
+
+在 macOS 和 Linux 上，工具调用和输入提示只在可能有东西要输出时才等 teamai：`TodoWrite` 调用（要完整运行才知道该不该提醒；recall 关着时不提醒，什么也不输出），或者有提示留给它、或在通过 HTTP 同步的机器上的输入提示。其他时候 hook 启动一个后台进程就返回，由这个进程记下事件。`~/.teamai/debug.log` 里能看到走的是哪条路：
+
+```text
+2026-11-09T09:14:02.118Z [DEBUG] [hook-dispatch] post-tool-use/claude fast path
+2026-11-09T09:14:02.161Z [DEBUG] [hook-dispatch] post-tool-use/claude background: 16ms total, 5 handlers, slowest dashboard-report=15ms | dashboard-report=15ms(ok) local-agent-sync=13ms(ok) recall-attribution=12ms(ok) skill-use=9ms(ok) new-checkout=8ms(ok)
+2026-11-09T09:14:09.530Z [DEBUG] [hook-dispatch] prompt-submit/claude fast path
+2026-11-09T09:14:09.571Z [DEBUG] [hook-dispatch] prompt-submit/claude background: 13ms total, 2 handlers, slowest dashboard-report=13ms | dashboard-report=13ms(ok) skill-mention=12ms(ok)
+```
+
+在任何 teamai 作用域之外的目录里，后台进程停在 `[hook-dispatch] post-tool-use/claude no scope`。
 
 ```bash
 teamai hooks list
@@ -261,7 +272,14 @@ hooks:
     command: bash ~/.teamai/team-scripts/scan-secret.sh
     timeout: 15
     tools: [claude, cursor]
+
+builtin:
+  disabled: [Hook dispatch post-tool-use TodoWrite]   # 不要 TodoWrite 提醒
+  overrides:
+    Hook dispatch stop: { timeout: 30 }
 ```
+
+每次工具调用只跑一条 `PostToolUse` 条目 `Hook dispatch post-tool-use wildcard`，`TodoWrite` 提醒也在里面跑。把 `Hook dispatch post-tool-use TodoWrite` 写进 `disabled` 仍然会关掉提醒。给这个 key 设超时不起作用，`teamai doctor` 会提示。
 
 只给一个项目时写到 `hooks/<ns>/hooks.yaml`。
 
@@ -422,9 +440,9 @@ Antigravity 的用户级 server 写入 `~/.gemini/config/mcp_config.json`。项�
 
 agy 支持 stdio 和 HTTP server，不写 `type`；`sse` server 不会写给 agy，pull 会给出警告。`agy mcp list` 只显示用户文件里的 server，插件里的 server 在会话中可用。
 
-WorkBuddy 按顺序使用第一个已存在的用户文件：`~/.workbuddy/.mcp.json`、`~/.workbuddy/mcp.json`、`~/.codebuddy.json`。`CODEBUDDY_CONFIG_DIR` 会移动最后一个文件。项目使用 `.mcp.json`，仅有 `mcp.json` 时使用后者。开启 `sharing.gitExclude` 后，server 写入 `.codebuddy.json` 的 `projects[<项目路径>].mcpServers`。这些路径基于 CodeBuddy 2.168.0 引擎，尚未认证 WorkBuddy 启动器的主目录绑定。Pull 只从旧项目文件 `.workbuddy/mcp.json` 移除未被修改的 teamai 条目。
+WorkBuddy 按顺序使用第一个已存在的用户文件：活根下的 `.mcp.json`、`mcp.json`（活根是 `.workbuddy/` 还是 `.workbuddy-ai/`，见下），然后是 `~/.codebuddy.json`。`CODEBUDDY_CONFIG_DIR` 会移动最后一个文件。项目使用 `.mcp.json`，仅有 `mcp.json` 时使用后者。开启 `sharing.gitExclude` 后，server 写入 `.codebuddy.json` 的 `projects[<项目路径>].mcpServers`。这些路径基于 CodeBuddy 2.168.0 引擎，尚未认证 WorkBuddy 启动器的主目录绑定。Pull 只从旧项目文件 `.workbuddy/mcp.json` 移除未被修改的 teamai 条目。
 
-主目录或项目中存在 `.workbuddy-ai/` 时（WorkBuddy AI，即国际版），默认技能路径改为 `.workbuddy-ai/skills`。其他内容仍要等 `.workbuddy/` 存在才写入，所以只有 `.workbuddy-ai/` 的成员收不到规则、团队指令、agent、MCP server 和钩子，`teamai doctor` 会以 `workbuddy receives ...` 失败并列出被搁置的项。
+WorkBuddy 的用户文件写到**最后启动的那个 app** 的数据根 —— `.workbuddy/`，或 WorkBuddy AI（国际版）的 `.workbuddy-ai/` —— 依据两个根各自的 `last-launch.json`：技能、规则、团队指令、agent 和 MCP 文件都跟随。目录存在本身不作数，因为卸载任一 app 都会把自己的根留下；两边都没有记录时沿用旧规则，即存在 `.workbuddy-ai/` 就换路径。项目作用域只换技能，团队 `userScope` 覆盖保留它指定的目标，`settings.json` 与钩子仍留在 `.workbuddy/`，`teamai doctor` 以活根作为安装凭据。
 
 工具主目录或配置的 MCP 路径改变时，pull 保留旧副本并提示一次。确认没有工具读取后再删除。Doctor 会报告工具不读取的映射、已移动的文件，以及仅在项目根目录启动会话时才读取的项目 MCP。MCP 通道未知的内部版本只显示提示，不猜测配置路径。
 
@@ -555,3 +573,60 @@ projects:
 self 模式下，如果当前分支落后于默认分支，推送修改过的 skill 会在可能覆盖主干文件时以 exit 2 停止。检查覆盖整个 skill 目录，包括参考文件和删除操作，即使本地改的是另一个文件也会检查。先合并默认分支、解决 skill 差异，再重试；已包含主干修改的副本可以正常推送。
 
 团队在原命名空间重新加入退役 agent 后，应直接编辑该命名空间源文件，旧的平铺副本作为备份保留。删除退役的根目录副本不会把剩余工具副本变成新 agent。即使 checkout 已跟上默认分支，编辑或转换已放置的 agent 仍会检查上次投递的 blob。
+
+## 保留的目录标记文件名
+
+以下文件名保留给以目录形式存放的资源，就像技能是 `skills/<name>/SKILL.md`：
+
+| 目录 | 标记文件 |
+|---|---|
+| `workflows/` | `WORKFLOW.yaml` |
+| `hooks/` | `HOOK.yaml` |
+| `rules/` | `RULE.md` |
+| `mcp/` | `MCP.yaml` |
+| `benchmarks/` | `SUITE.yaml` |
+| `scorers/` | `SCORER.md` |
+| `agents/` | `AGENT.md` |
+
+在该类型目录下（任意深度）包含对应标记文件的目录，就是一个目录型资源。当前版本还不读取这些目录类型：它会整体跳过这样的目录，团队仓库的其他内容照常 pull：
+
+```text
+rules/
+├── style.md                    交付：规则 "style"
+├── api-style/
+│   ├── RULE.md                 跳过：rules/api-style/ 是规则目录
+│   ├── RULE.zh.md              跳过
+│   └── checklist.md            跳过
+└── backend/
+    ├── db.md                   交付：规则 "backend/db"
+    └── migrations/
+        └── RULE.md             跳过：rules/backend/migrations/ 是规则目录
+workflows/
+├── ship.yaml                   交付：工作流 "ship"
+└── release/
+    └── WORKFLOW.yaml           跳过：不会出现工作流 "WORKFLOW"，也不会出现命名空间 "release"
+```
+
+pull 对每个目录提示一次；由 hook 触发的 pull 会把同样的内容写进 `~/.teamai/debug.log`：
+
+```console
+$ teamai pull
+⚠ rules/api-style/ is a rule folder, which this teamai cannot read yet; it was skipped. Run teamai update.
+⚠ rules/backend/migrations/ is a rule folder, which this teamai cannot read yet; it was skipped. Run teamai update.
+⚠ workflows/release/ is a workflow folder, which this teamai cannot read yet; it was skipped. Run teamai update.
+✔ [user] Synced 2 rule(s)
+✔ [user] Synced 1 workflow
+```
+
+`teamai status`、`teamai doctor`、`teamai review --branch` 和 dashboard 都会列出这些目录。push 不会改动它们，团队也不需要声明任何东西。
+
+文件名必须完全一致：`rules/lint/rule.md` 仍然是规则 `lint/rule`，在 macOS 和 Windows 上也一样。
+
+仓库里已经有这些文件名的，例如 `rules/onboarding/RULE.md`，之前会被当作规则 `onboarding/RULE` 交付。从这个版本起该目录会被跳过，pull 会删除之前从中交付的副本。要继续把它当作规则，改个文件名：
+
+```bash
+git mv rules/onboarding/RULE.md rules/onboarding/overview.md
+git commit -m "rules: rename onboarding/RULE.md, a reserved folder marker"
+```
+
+团队提交目录型资源之前，每位成员都应升级到认识这些文件名的版本。旧版本会把 `rules/api-style/` 里的每个文件各自当作一条始终生效的规则。

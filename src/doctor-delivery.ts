@@ -1080,7 +1080,8 @@ async function buildCursorUserRulesHookChecks(ctx: DoctorContext): Promise<Check
   const { buildHandlerRegistry } = await import('./hook-handlers.js');
   const envHint = buildHandlerRegistry().find((registration) => registration.handler.name === 'team-env-hint');
   const reply = await envHint?.handler.execute({ hook_event_name: 'SessionStart' }, 'cursor', localConfig) ?? null;
-  const envText = reply === null ? '' : String(JSON.parse(reply)?.hookSpecificOutput?.additionalContext ?? '');
+  const textReply = z.string().safeParse(reply);
+  const envText = !textReply.success ? '' : String(JSON.parse(textReply.data)?.hookSpecificOutput?.additionalContext ?? '');
   const length = (envText === '' ? text : `${text}\n${envText}`).trim().length;
   checks.push({
     name: 'Team rules and the team env hint fit one Cursor hook reply',
@@ -2226,6 +2227,27 @@ export async function buildEntryScopeKeyCheck(ctx: DoctorContext): Promise<Check
     check: async () => false,
     fix: messages.join(' '),
   }];
+}
+
+/**
+ * A team timeout for the TodoWrite entry, which teamai stopped installing when
+ * the hint moved into the wildcard pass (#1788), applies to nothing. A note,
+ * not a check: nothing is broken, so a team's `teamai doctor` stays green. Its
+ * `builtin.disabled` listing still turns the hint off, so only the override is
+ * noted.
+ */
+export async function retiredBuiltinOverrideNotes(ctx: DoctorContext): Promise<string[]> {
+  const { readBuiltinOverride } = await import('./resources/hooks.js');
+  const { POST_TOOL_USE_WILDCARD_KEY, RETIRED_TODOWRITE_HOOK_KEY } = await import('./builtin-hooks.js');
+  const builtin = await readBuiltinOverride(ctx.localConfig);
+
+  if (!builtin.known || builtin.override?.overrides?.[RETIRED_TODOWRITE_HOOK_KEY] === undefined) return [];
+
+  return [
+    `hooks/hooks.yaml sets a timeout under \`builtin.overrides\` for \`${RETIRED_TODOWRITE_HOOK_KEY}\`, an entry teamai no longer installs: `
+      + `the TodoWrite hint runs in \`${POST_TOOL_USE_WILDCARD_KEY}\`, so this timeout is ignored. `
+      + `Remove it from hooks/hooks.yaml; a timeout for \`${POST_TOOL_USE_WILDCARD_KEY}\` applies to every tool call.`,
+  ];
 }
 
 /**

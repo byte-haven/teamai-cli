@@ -75,6 +75,8 @@ Choice, followed by an optional note: edit Weekday deploys
 
 An accepted item lands by its type in `rules/`, `docs/` or `learnings/` of the team repo, with that `type:` in its frontmatter, and the import commits and pushes. A file the AI tool cannot classify fails the import, and nothing is written. The review needs a terminal: inside a workflow step, or with input that is not a terminal, pass `--all`. `--from-claude` is the older name of `--from-tools`. The workflows behind these are [`teamai-import-rules` and `teamai-import-from-iwiki`](workflow.md#default-workflows); a stopped import continues with `teamai workflow resume <run>`, which replaces `--resume`.
 
+When section writes are queued in `.teamai/pending-review.jsonl`, `teamai review --apply` and `--reject` preserve entries another import adds concurrently. Queue writers share a lock; if it stays busy, the command fails without changing the queue. Wait for the other writer to finish, then retry.
+
 ### Searching knowledge
 
 ```bash
@@ -157,7 +159,7 @@ teamai recall disable
 teamai recall status
 ```
 
-One machine overrides this with `recallEnabled` in `~/.teamai/config.yaml`. `TEAMAI_RECALL_DISABLED=1` forces it off, and `teamai recall status` names it when it does. While it is off, pull does not install recall and removes the recall agent and rule an earlier pull installed. `teamai recall` still searches. The variable changes files that every shell in the scope shares: a pull from a shell with it set removes the recall files and the CLAUDE.md recall block for the whole scope, and a pull from a shell without it puts them back.
+One machine overrides this with `recallEnabled` in `~/.teamai/config.yaml`. `TEAMAI_RECALL_DISABLED=1` forces it off, and `teamai recall status` names it when it does. While it is off, pull does not install recall and removes the recall agent and rule an earlier pull installed, and the hooks record no adoption, cast no vote, push none and give no `TodoWrite` reminder. `teamai recall` still searches. `recall enable` and `recall disable` take effect at the next hook event: nothing is installed or removed for that. The variable changes files that every shell in the scope shares: a pull from a shell with it set removes the recall files and the CLAUDE.md recall block for the whole scope, and a pull from a shell without it puts them back.
 
 A team can ship its own recall agent: see [Replace the recall agent](sharing.md#replace-the-recall-agent).
 

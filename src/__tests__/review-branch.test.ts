@@ -1648,6 +1648,26 @@ describe('reviewBranchDir — benchmarks', () => {
       message: 'benchmarks/fix/suite.yaml: suite "fix" lists scorer "nope", which has no valid scorers/nope.md; the benchmark does not start without it',
     }]);
   });
+
+  it('fails a task that lists a scorer the branch does not have', async () => {
+    await writeScorer(repoDir, 'quality.md', VALID_SCORER);
+    await fse.outputFile(path.join(repoDir, 'benchmarks', 'fix', 'suite.yaml'), [
+      'schemaVersion: v1alpha1', 'name: fix', 'repo: https://github.com/acme/app.git', 'defaults: { tool: claude }', 'arms: [{ name: claude }]', 'timeout: 1h', '',
+    ].join('\n'));
+    await fse.outputFile(path.join(repoDir, 'benchmarks', 'fix', 'tasks', 'fix.yaml'), [
+      'schemaVersion: v1alpha1', 'title: Fix it', 'prompt: Make the test pass.', `startingCommit: ${'a'.repeat(40)}`, 'check: { run: node test.js, protect: [test.js] }', 'scorers: [quality, nope]', '',
+    ].join('\n'));
+
+    const review = await reviewBranchDir(BRANCH, repoDir);
+
+    expect(review.ok).toBe(false);
+    expect(review.findings).toEqual([{
+      level: 'fail',
+      check: 'workflows',
+      path: 'benchmarks/fix/tasks/fix.yaml',
+      message: 'benchmarks/fix/tasks/fix.yaml: task "fix" of suite "fix" lists scorer "nope", which has no valid scorers/nope.md; the benchmark does not start without it',
+    }]);
+  });
 });
 
 describe('materializeRef — branch materialization from git', () => {
@@ -1764,5 +1784,52 @@ describe('materializeRef — branch materialization from git', () => {
       await fse.remove(gitRepo);
       await fse.remove(destDir);
     }
+  });
+});
+
+describe('reviewBranchDir: folders this teamai cannot read (#1791)', () => {
+  let repoDir: string;
+
+  beforeEach(async () => {
+    repoDir = await fse.mkdtemp(path.join(os.tmpdir(), 'teamai-review-markers-'));
+  });
+
+  afterEach(async () => {
+    await fse.remove(repoDir);
+  });
+
+  it('warns once per skipped folder and reviews none of its files', async () => {
+    // Bad names inside the folders: a review that read them would report them.
+    await fse.outputFile(path.join(repoDir, 'rules', 'api-style', 'RULE.md'), '# API style\n');
+    await fse.outputFile(path.join(repoDir, 'rules', 'api-style', 'Bad Name.md'), '# Bad\n');
+    await fse.outputFile(path.join(repoDir, 'workflows', 'release', 'WORKFLOW.yaml'), 'not: [valid\n');
+
+    const review = await reviewBranchDir(BRANCH, repoDir);
+
+    expect(review.findings).toEqual([
+      {
+        level: 'warn',
+        check: 'structure',
+        path: 'rules/api-style/',
+        message: 'rules/api-style/ is a rule folder, which this teamai cannot read yet; it was skipped. Run teamai update.',
+      },
+      {
+        level: 'warn',
+        check: 'structure',
+        path: 'workflows/release/',
+        message: 'workflows/release/ is a workflow folder, which this teamai cannot read yet; it was skipped. Run teamai update.',
+      },
+    ]);
+  });
+
+  it('checks no scoring settings in a scorer folder', async () => {
+    await fse.outputFile(path.join(repoDir, 'scorers', 'style', 'SCORER.md'), '# Style\n');
+    await fse.outputFile(path.join(repoDir, 'scorers', 'style', 'scoring.yaml'), 'batch: maybe\n');
+
+    const review = await reviewBranchDir(BRANCH, repoDir);
+
+    expect(review.findings.map((finding) => finding.message)).toEqual([
+      'scorers/style/ is a scorer folder, which this teamai cannot read yet; it was skipped. Run teamai update.',
+    ]);
   });
 });

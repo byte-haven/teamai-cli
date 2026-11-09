@@ -246,9 +246,20 @@ Limits:
 | Event | What it does |
 |-------|----------------|
 | `SessionStart` | Pull team resources and record the session start |
-| `PostToolUse` | Record skill use |
+| `PostToolUse` | Record skill use. After a `TodoWrite` call, remind the agent to use `teamai-recall` while recall is on |
 | `UserPromptSubmit` | Record the prompt |
 | `Stop` | Check for a CLI update and record the session end |
+
+On macOS and Linux, a tool call or a prompt waits for teamai only when it may have something to print: a `TodoWrite` call, which runs in full to find out whether the reminder applies (with recall off it does not, and nothing is printed), or a prompt with a hint left for it or on a machine that syncs over HTTP. Otherwise the hook starts a background process and returns, and that process records the event. `~/.teamai/debug.log` shows which happened:
+
+```text
+2026-11-09T09:14:02.118Z [DEBUG] [hook-dispatch] post-tool-use/claude fast path
+2026-11-09T09:14:02.161Z [DEBUG] [hook-dispatch] post-tool-use/claude background: 16ms total, 5 handlers, slowest dashboard-report=15ms | dashboard-report=15ms(ok) local-agent-sync=13ms(ok) recall-attribution=12ms(ok) skill-use=9ms(ok) new-checkout=8ms(ok)
+2026-11-09T09:14:09.530Z [DEBUG] [hook-dispatch] prompt-submit/claude fast path
+2026-11-09T09:14:09.571Z [DEBUG] [hook-dispatch] prompt-submit/claude background: 13ms total, 2 handlers, slowest dashboard-report=13ms | dashboard-report=13ms(ok) skill-mention=12ms(ok)
+```
+
+In a folder outside every teamai scope, the background process stops at `[hook-dispatch] post-tool-use/claude no scope`.
 
 ```bash
 teamai hooks list
@@ -270,7 +281,14 @@ hooks:
     command: bash ~/.teamai/team-scripts/scan-secret.sh
     timeout: 15
     tools: [claude, cursor]
+
+builtin:
+  disabled: [Hook dispatch post-tool-use TodoWrite]   # no TodoWrite reminder
+  overrides:
+    Hook dispatch stop: { timeout: 30 }
 ```
+
+Every tool call runs one `PostToolUse` entry, `Hook dispatch post-tool-use wildcard`, and the `TodoWrite` reminder runs in it. Listing `Hook dispatch post-tool-use TodoWrite` under `disabled` still turns the reminder off. A timeout for that key does nothing, and `teamai doctor` says so.
 
 A hook for one project goes in `hooks/<ns>/hooks.yaml`.
 
@@ -430,9 +448,9 @@ Antigravity takes user servers in `~/.gemini/config/mcp_config.json`. It reads a
 
 agy takes stdio and HTTP servers, with no `type`; pull skips an `sse` server for agy with a warning. `agy mcp list` shows only the user file's servers; a plugin's appear in a session.
 
-WorkBuddy uses the first existing user file in `~/.workbuddy/.mcp.json`, `~/.workbuddy/mcp.json`, and `~/.codebuddy.json`. `CODEBUDDY_CONFIG_DIR` moves the last file. A project uses `.mcp.json`, or `mcp.json` when only that exists. With `sharing.gitExclude` on, its servers use `projects[<project path>].mcpServers` in `.codebuddy.json`. These paths follow the CodeBuddy 2.168.0 engine; WorkBuddy's launcher binding is not certified. Pull removes only unchanged teamai entries from the former `.workbuddy/mcp.json` project file.
+WorkBuddy uses the first existing user file in `.mcp.json` and `mcp.json` under its live root (`.workbuddy/` or `.workbuddy-ai/`, see below), then `~/.codebuddy.json`. `CODEBUDDY_CONFIG_DIR` moves the last file. A project uses `.mcp.json`, or `mcp.json` when only that exists. With `sharing.gitExclude` on, its servers use `projects[<project path>].mcpServers` in `.codebuddy.json`. These paths follow the CodeBuddy 2.168.0 engine; WorkBuddy's launcher binding is not certified. Pull removes only unchanged teamai entries from the former `.workbuddy/mcp.json` project file.
 
-When `.workbuddy-ai/` exists in the home or project (WorkBuddy AI, the international edition), the default skills path moves to `.workbuddy-ai/skills`. Every other surface still waits for `.workbuddy/`, so a member with only `.workbuddy-ai/` gets no rules, team instructions, agents, MCP servers or hooks, and `teamai doctor` fails `workbuddy receives ...` with the ones held.
+WorkBuddy's user files go to the data root of whichever app launched last — `.workbuddy/`, or `.workbuddy-ai/` for WorkBuddy AI, the international edition — read from each root's `last-launch.json`: skills, rules, team instructions, agents and the MCP file. Presence decides nothing on its own, because uninstalling either app leaves its root behind; with no record on either side the old rule holds, where a present `.workbuddy-ai/` moves the paths. Project scope moves skills only, a team's `userScope` override keeps the destination it names, `settings.json` and hooks stay in `.workbuddy/`, and `teamai doctor` takes the live root as the install proof.
 
 When a tool's home or configured MCP path moves, pull leaves old copies in place and names them once. Remove them after no tool reads them. Doctor reports unread mappings, moved files, and project MCP that is read only from a session started at the project root. Internal builds with an unknown MCP channel get a note instead of a guessed config.
 
@@ -563,3 +581,60 @@ projects:
 In self mode, pushing an edited skill from a checkout behind the default branch stops with exit 2 if it would overwrite an upstream file. The check covers the whole skill directory, including references and deletions, even when your edit is in another file. Merge the default branch, reconcile the skill, and retry; a copy that already contains the upstream changes can be pushed.
 
 If the team recreates a retired agent at its old namespace, edit that namespace source directly; the old flattened copy remains a backup. Deleting the retired root copy does not make its remaining tool copies new agents. Editing or converting a placed agent also checks the last delivered blob after the checkout has caught up with the default branch.
+
+## Reserved folder names
+
+These file names are reserved for resources kept as a folder, the way a skill is `skills/<name>/SKILL.md`:
+
+| Directory | Marker |
+|---|---|
+| `workflows/` | `WORKFLOW.yaml` |
+| `hooks/` | `HOOK.yaml` |
+| `rules/` | `RULE.md` |
+| `mcp/` | `MCP.yaml` |
+| `benchmarks/` | `SUITE.yaml` |
+| `scorers/` | `SCORER.md` |
+| `agents/` | `AGENT.md` |
+
+A directory under that type's directory, at any depth, that holds its marker is a folder. This release reads none of these folder types yet. It skips each folder whole, and pulls the rest of the team repo as usual:
+
+```text
+rules/
+├── style.md                    delivered: rule "style"
+├── api-style/
+│   ├── RULE.md                 skipped: rules/api-style/ is a rule folder
+│   ├── RULE.zh.md              skipped
+│   └── checklist.md            skipped
+└── backend/
+    ├── db.md                   delivered: rule "backend/db"
+    └── migrations/
+        └── RULE.md             skipped: rules/backend/migrations/ is a rule folder
+workflows/
+├── ship.yaml                   delivered: workflow "ship"
+└── release/
+    └── WORKFLOW.yaml           skipped: no workflow "WORKFLOW", no namespace "release"
+```
+
+Pull says so once per folder. A pull a hook starts writes the same lines to `~/.teamai/debug.log`:
+
+```console
+$ teamai pull
+⚠ rules/api-style/ is a rule folder, which this teamai cannot read yet; it was skipped. Run teamai update.
+⚠ rules/backend/migrations/ is a rule folder, which this teamai cannot read yet; it was skipped. Run teamai update.
+⚠ workflows/release/ is a workflow folder, which this teamai cannot read yet; it was skipped. Run teamai update.
+✔ [user] Synced 2 rule(s)
+✔ [user] Synced 1 workflow
+```
+
+`teamai status`, `teamai doctor`, `teamai review --branch` and the dashboard list the same folders. Push leaves them alone, and the team declares nothing.
+
+The name must match exactly. `rules/lint/rule.md` is still the rule `lint/rule`, on macOS and Windows too.
+
+A repo that already has one of these names, such as `rules/onboarding/RULE.md`, got it as the rule `onboarding/RULE`. From this release that directory is skipped, and pull removes the copies it delivered from it. To keep it a rule, rename the file:
+
+```bash
+git mv rules/onboarding/RULE.md rules/onboarding/overview.md
+git commit -m "rules: rename onboarding/RULE.md, a reserved folder marker"
+```
+
+Before a team commits a folder, every member should run a release that knows these names. A member on an older one reads each file in `rules/api-style/` as its own always-on rule.

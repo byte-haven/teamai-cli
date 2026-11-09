@@ -6,6 +6,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
+import { holdsMarker, unreadMarker } from '../folder-markers.js';
 import { isModelAlias, loadTeamModelAliases } from '../models/aliases.js';
 import { resolveNamespacedItems, type NamespaceCandidate } from '../namespace-resolver.js';
 import { loadProjectsManifest } from '../projects.js';
@@ -181,10 +182,17 @@ async function suiteSources(config: LocalConfig, everyNamespace: boolean): Promi
 
     if (!stat?.isDirectory()) return [];
 
-    return (await fs.readdir(full, { withFileTypes: true }))
+    const names = (await fs.readdir(full, { withFileTypes: true }))
       .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
       .map((entry) => entry.name)
       .sort((left, right) => left.localeCompare(right));
+
+    // A suite folder this release cannot read is left out whole (#1791): on a
+    // file system that ignores case its SUITE.yaml would read as suite.yaml.
+    const marker = unreadMarker('benchmarks');
+    const held = await Promise.all(names.map((name) => holdsMarker(path.join(full, name), marker)));
+
+    return names.filter((_, index) => !held[index]);
   };
 
   const invalid: WorkflowDiagnostic[] = [];
@@ -274,8 +282,12 @@ async function syncSuites(config: LocalConfig, options: SyncScorerOptions, resul
     if (parsed.ok) {
       for (const warning of parsed.warnings) log.warn(`[benchmarks] ${formatDiagnostic(warning)}`);
 
-      for (const scorer of parsed.suite.scorers.filter((listed) => !result.scorers.cached.includes(listed))) {
-        const unknown: UnknownScorer = { kind: 'suite', file: source.suite.relativePath, suite: parsed.suite.name, scorer };
+      const listed: UnknownScorer[] = [
+        ...parsed.suite.scorers.map((scorer): UnknownScorer => ({ kind: 'suite', file: source.suite.relativePath, suite: parsed.suite.name, scorer })),
+        ...parsed.suite.tasks.flatMap((task) => (task.scorers ?? []).map((scorer): UnknownScorer => ({ kind: 'task', file: task.relativePath, suite: parsed.suite.name, task: task.id, scorer }))),
+      ];
+
+      for (const unknown of listed.filter(({ scorer }) => !result.scorers.cached.includes(scorer))) {
         result.unknownScorers.push(unknown);
         log.warn(`[benchmarks] ${formatUnknownScorer(unknown)}`);
       }
