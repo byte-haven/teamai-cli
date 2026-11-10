@@ -349,7 +349,7 @@ const GIT_PULL_FETCH_CAP_MS = 5_000;
  * changed. With a separate team repo, the team repo is fetched inline within
  * GIT_PULL_FETCH_CAP_MS and delivered when its revision moved (the rev fast
  * path skips it otherwise); past the cap, and for learnings, reports and
- * sources, a detached pull takes over. In single-repo (self) mode the team
+ * sources, a detached pull takes over. In self mode the team
  * repo is the working tree `git pull` just updated: delivered with no network.
  */
 const gitPullHandler: HookHandler = {
@@ -543,7 +543,7 @@ const dashboardReportHandler: HookHandler = {
   async execute(stdin, tool, config) {
     // Registered with requiresConfig: a session outside any scope is not recorded.
     if (!config) return null;
-    const { parseHookEvent, appendEvent, compactEvents, dataHomeKey, eventProjectAnchor, addGitStateAtStart, addGitHeadAtStop, gitStateIn } = await import('./dashboard-collector.js');
+    const { parseHookEvent, appendEvent, compactEvents, dataHomeKey, eventRepoAnchor, addGitStateAtStart, addGitHeadAtStop, gitStateIn } = await import('./dashboard-collector.js');
     const { getDataHome } = await import('./types.js');
     const raw = JSON.stringify(stdin);
     // The dispatcher's scope, which knows the project even when the event
@@ -561,13 +561,13 @@ const dashboardReportHandler: HookHandler = {
     if (event) {
       event.dataHomeKey = scopeKey;
 
-      const [projectAnchor] = await Promise.all([
-        eventProjectAnchor(event.cwd, event.sessionId),
+      const [repoAnchor] = await Promise.all([
+        eventRepoAnchor(event.cwd, event.sessionId),
         addGitStateAtStart(event, gitStateIn(stdin)),
         addGitHeadAtStop(event),
       ]);
 
-      event.projectAnchor = projectAnchor;
+      event.projectAnchor = repoAnchor;
       // The foreground dispatcher's, so a background pass records what the session's own environment said.
       const { readSessionRun } = await import('./launch-context.js');
       Object.assign(event, readSessionRun(stdin));
@@ -717,7 +717,7 @@ const contributeCheckHandler: HookHandler = {
     const { readSessionRun, sessionRun } = await import('./launch-context.js');
     const run = readSessionRun(stdin) ?? sessionRun(process.env);
     const offer = localConfig ? async () => (await import('./session-share.js')).SessionShare.reminderOffer(localConfig, { tool, sessionId, cwd: cwd ?? process.cwd(), run }) : undefined;
-    const { hint } = await contributeCheckForSession(sessionId, cwd, transcriptPath, stash, offer);
+    const { hint } = await contributeCheckForSession(sessionId, cwd, transcriptPath, stash, offer, localConfig);
 
     if (!hint) return null;
 
@@ -967,11 +967,12 @@ const todowriteHintHandler: HookHandler = {
     const { shouldSkipTodoWriteHint, buildHintMessage } = await import('./todowrite-hint.js');
 
     if (shouldSkipTodoWriteHint(deriveSessionId(stdin))) return null;
+    const { DefaultHooks } = await import('./default-hooks.js');
 
     return JSON.stringify({
       hookSpecificOutput: {
         hookEventName: 'PostToolUse',
-        additionalContext: buildHintMessage(await teamAgentLanguage(config)),
+        additionalContext: buildHintMessage(await DefaultHooks.load('teamai-todowrite-hint', config), await teamAgentLanguage(config)),
       },
     });
   },
@@ -1055,16 +1056,18 @@ const teamEnvHintHandler: HookHandler = {
       return description ? `${name} (${description})` : name;
     }).join(', ');
 
+    const { DefaultHooks } = await import('./default-hooks.js');
+    const hook = await DefaultHooks.load('teamai-env-hint', config);
+    const language = await teamAgentLanguage(config);
+
     return JSON.stringify({
       hookSpecificOutput: {
         hookEventName: 'SessionStart',
         additionalContext: [
-          ...plain.length > 0 ? [`Team env variables in this scope: ${described(plain)}.`] : [],
-          ...secrets.length > 0 ? [`Team secrets in this scope: ${described(secrets)}.`] : [],
-          'Run the commands that need them through `teamai env exec -- <command>` so they get this directory\'s team values.',
-          ...secrets.length > 0
-            ? ['Never ask for, read or print a secret value; if one is missing, ask the member to run `teamai env set KEY` in their own terminal.']
-            : [],
+          ...plain.length > 0 ? [hook.text('variables', language).render({ variables: described(plain) })] : [],
+          ...secrets.length > 0 ? [hook.text('secrets', language).render({ secrets: described(secrets) })] : [],
+          hook.text('exec', language).render({}),
+          ...secrets.length > 0 ? [hook.text('secrets-rule', language).render({})] : [],
         ].join(' '),
       },
     });

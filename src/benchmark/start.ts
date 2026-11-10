@@ -9,6 +9,7 @@ import path from 'node:path';
 import { isRecordableLabel, isRecordableName, observeCheckout } from '../agent-observation.js';
 import { loadLocalConfigForScope } from '../config.js';
 import { isModelAlias, loadModelAliases, loadTeamModelAliases, noModelCause, noModelReason, resolveModelValue, type ModelAliases, type ModelResolution, type NoModel } from '../models/aliases.js';
+import { readFolderMarker, RESOURCE_LAYOUTS } from '../resources/resolver.js';
 import { defaultScorerRubric, pinScorers } from '../scorers/cache.js';
 import { RunScorers } from '../scorers/run-scorers.js';
 import { pinnedDefinition, type PinnedScorer } from '../scorers/pin.js';
@@ -157,7 +158,7 @@ function durationText(ms: number): string {
 type Frozen = { ok: true; suite: Suite; plan: BenchmarkPlan; committed: CommittedSuite; pinned: Record<string, PinnedScorer>; armWorkflows: Map<string, PinnedArmWorkflow>; correctnessRubric: string } | Refused;
 
 /**
- * Suite `name` as the plan freezes it, at the team revision this checkout last pulled: its arms' team assets and models,
+ * Suite `name` as the plan freezes it, at the team revision this checkout last pulled: its arms' team resources and models,
  * its team scorers pinned, the correctness rubric of every arm (the team's scorers/teamai-correctness.md that pull kept,
  * else teamai's), its check files committed into the commit cache, and every task commit fetched into it.
  * Refused when any of them cannot be, or when the suite needs a judge this machine cannot run.
@@ -171,7 +172,7 @@ async function freezeSuite(config: LocalConfig, name: string, options: Benchmark
   const cached = await loadCachedSuite(config, name);
 
   if (cached === null) {
-    return refuse(error('benchmark_not_found', `Suite "${name}" has no runnable version for this member. Check benchmarks/${name}/suite.yaml and that your roles or projects receive its namespace, push it, run teamai pull, and start again.`));
+    return refuse(error('benchmark_not_found', `Suite "${name}" has no runnable version for this member. Check benchmarks/${name}/SUITE.yaml and that your roles or projects receive its namespace, push it, run teamai pull, and start again.`));
   }
 
   const tasks = chosenOf(cached.tasks, options.chosen.tasks, ({ id }) => id);
@@ -359,7 +360,7 @@ type Refusal = ReturnType<typeof error>;
 
 type Refused = { ok: false; refused: Refusal };
 
-/** The arm as the plan freezes it, its team assets resolved before its model, or why start refuses it. */
+/** The arm as the plan freezes it, its team resources resolved before its model, or why start refuses it. */
 async function plannedArm(config: LocalConfig, arm: Arm, pulled: string, aliases: () => Promise<ModelAliases>): Promise<{ ok: true; arm: PlannedArm } | Refused> {
   const team = await resolveTeam(config, arm, pulled);
 
@@ -370,9 +371,9 @@ async function plannedArm(config: LocalConfig, arm: Arm, pulled: string, aliases
 }
 
 /**
- * The team assets of `arm` as the plan freezes them: a ref resolved, as `pull --team-ref` resolves it, to a commit on the
- * team remote; the paths it runs without checked at the pulled revision, with the arm's role (`withoutRefusal`). An arm without team assets is refused on a
- * machine whose user-scope install delivers to its tool, since the tool would read those assets from the home.
+ * The team resources of `arm` as the plan freezes them: a ref resolved, as `pull --team-ref` resolves it, to a commit on the
+ * team remote; the paths it runs without checked at the pulled revision, with the arm's role (`withoutRefusal`). An arm without team resources is refused on a
+ * machine whose user-scope install delivers to its tool, since the tool would read those resources from the home.
  */
 async function resolveTeam(config: LocalConfig, { name, tool, team, role }: Arm, pulled: string): Promise<{ ok: true; team: ArmTeam } | Refused> {
   switch (team.kind) {
@@ -382,7 +383,7 @@ async function resolveTeam(config: LocalConfig, { name, tool, team, role }: Arm,
       const user = await loadLocalConfigForScope('user', undefined, { dryRun: true, suppressMigrationNotice: true });
 
       if (user && (user.enabledAgents === undefined || user.enabledAgents.includes(tool))) {
-        return { ok: false, refused: error('arm_team_unclean', `Arm "${name}" runs without team assets, and this machine's user-scope teamai install delivers team assets to ${tool} in your home, where its trials would read them. Start the benchmark on a machine where teamai is installed only in workspace scope.`) };
+        return { ok: false, refused: error('arm_team_unclean', `Arm "${name}" runs without team resources, and this machine's user-scope teamai install delivers team resources to ${tool} in your home, where its trials would read them. Start the benchmark on a machine where teamai is installed only in workspace scope.`) };
       }
 
       return { ok: true, team: { kind: 'none' } };
@@ -428,9 +429,9 @@ interface ComparedFiles {
 }
 
 /**
- * The skills each arm's team assets add, remove or change against the `baseline` team revision, by directory under
+ * The skills each arm's team resources add, remove or change against the `baseline` team revision, by directory under
  * skills/: for an arm on another ref, as git compares the two revisions; for an arm without some paths, those of the
- * baseline it leaves out, whole or in part, namespaced ones too. An arm on the pulled revision, or with no team assets,
+ * baseline it leaves out, whole or in part, namespaced ones too. An arm on the pulled revision, or with no team resources,
  * changes none.
  */
 async function skillChangesOf(config: LocalConfig, arms: readonly PlannedArm[], { baseline, defaults }: { baseline: string; defaults: string | undefined }): Promise<{ changes: SkillChanges[] } | { refused: Refusal }> {
@@ -606,7 +607,7 @@ async function armAliases(config: LocalConfig, revision: string, member: boolean
 
 /**
  * The team revision this checkout last pulled, as a launch of a tool that pull delivered to observes it. Refused when
- * pull delivered to no tool, when the delivered assets were edited since, or when the revision is on no branch of the
+ * pull delivered to no tool, when the delivered resources were edited since, or when the revision is on no branch of the
  * team remote, so another machine could not pull it.
  */
 async function pulledTeamRevision(config: LocalConfig, checkout: string): Promise<{ revision: string } | { refused: string }> {
@@ -664,7 +665,7 @@ export function outdatedBenchmarkPlan(run: RunState): WorkflowFailure | undefine
 
 /**
  * `teamai benchmark try <task file>`: whether a task's check tells its solution from no change, before the task reaches a
- * suite. Reads the task file and the suite.yaml two directories up from it as written, with no
+ * suite. Reads the task file and the SUITE.yaml (or suite.yaml) two directories up from it as written, with no
  * install, and validates both as pull does. A check task's check must fail by its own exit at `startingCommit`, as its
  * baseline must, and with `solutionCommit`, pass at the solution with the protected paths as `startingCommit` has them, as a
  * trial's check would read a correct change. Each runs in a fresh clone from `checkout`, or from a cache that fetched the
@@ -672,14 +673,18 @@ export function outdatedBenchmarkPlan(run: RunState): WorkflowFailure | undefine
  * record.
  */
 export async function tryBenchmarkTask(file: string, options: { checkout: string; signal?: AbortSignal; progress: (line: string) => void }): Promise<WorkflowEnvelope> {
-  const suiteFile = path.join(path.dirname(path.dirname(file)), 'suite.yaml');
+  const posix = (at: string): string => at.split(path.sep).join('/');
+  const suiteDir = path.dirname(path.dirname(file));
+  const held = await readFolderMarker(RESOURCE_LAYOUTS.benchmarks, { full: suiteDir, path: `${posix(suiteDir)}/` });
+
+  if (held.kind === 'invalid') return error('benchmark_invalid', held.message);
+  const suiteFile = path.join(suiteDir, held.kind === 'folder' ? held.marker : RESOURCE_LAYOUTS.benchmarks.marker);
   const read = (at: string): Promise<string | undefined> => fs.readFile(at, 'utf8').catch(() => undefined);
   const [suiteText, taskText] = [await read(suiteFile), await read(file)];
 
   if (taskText === undefined) return error('benchmark_not_found', `The task file ${file} could not be read. Pass the path of a task file, such as benchmarks/<suite>/tasks/<task>.yaml in a checkout of the team repo.`);
 
   if (suiteText === undefined) return error('benchmark_not_found', `${suiteFile} could not be read: teamai benchmark try reads the suite two directories up from the task file, as in benchmarks/<suite>/tasks/<task>.yaml.`);
-  const posix = (at: string): string => at.split(path.sep).join('/');
   const taskSource = { relativePath: posix(file), content: taskText };
   const files = await readSuiteFiles(path.dirname(suiteFile), posix(path.dirname(suiteFile)), [taskSource]);
   const parsed = parseSuite({ suite: { relativePath: posix(suiteFile), content: suiteText }, tasks: [taskSource], files });
