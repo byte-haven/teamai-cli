@@ -1,12 +1,12 @@
 import { chmod, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
-import { parseYaml } from './utils/yaml.js';
+import { mergeTeamConfig, parseYaml } from './utils/yaml.js';
 import { z } from 'zod';
 import { autoDetectInit, loadStateForScope, saveStateForScope } from './config.js';
 import { assertNotReadOnly } from './read-only.js';
 import {
   createGit, pullRepo, pushRepoBranch, checkoutMaster, unusedBranchName,
-  resetToCleanMaster, isDedicatedRepoRoot, getDefaultBranch, getFileContentAtRev, getHeadCommit, hashObject,
+  resetToCleanMaster, isDedicatedRepoRoot, getDefaultBranch, getFileContentAtRev, getHeadCommit, hashObject, prepareExplicitBranch, readFileAtRev,
 } from './utils/git.js';
 import { reconcilePlacementRecords, dropClosedPendingPushes,
   findPendingForItem, isRecordedItem, partiallySelectedEntries, pendingNamespaceFor, planPushGroups, recordedNamespace,
@@ -402,7 +402,7 @@ async function createPrWithFallback(
   branchName: string,
   title: string,
   description: string,
-  opts: { spawnTimeoutMs?: number } = {},
+  opts: { spawnTimeoutMs?: number; reuseExisting?: boolean } = {},
 ): Promise<string | null> {
   // A member's `init --provider` choice outranks the team's provider (#789).
   const provider = getProvider(localConfig.provider ?? teamConfig.provider);
@@ -420,9 +420,22 @@ async function createPrWithFallback(
     }
 
     const targetBranch = await getDefaultBranch(localConfig.repo.localPath);
+    const repo = `${repoInfo.owner}/${repoInfo.repo}`;
+
+    if (opts.reuseExisting && provider.pullRequests) {
+      const existing = await provider.pullRequests.findOpen({
+        repo, source: branchName, target: targetBranch, timeoutMs: 5000,
+      }).catch(() => undefined);
+
+      if (existing) {
+        mrSpin.succeed(`Existing PR updated: ${existing}`);
+
+        return existing;
+      }
+    }
 
     const prUrl = await provider.createPullRequest({
-      repo: `${repoInfo.owner}/${repoInfo.repo}`,
+      repo,
       source: branchName,
       target: targetBranch,
       title,
@@ -866,6 +879,11 @@ async function pushGroup(args: {
   let workingTreeDirtied = false;
 
   try {
+    // Check the explicit destination out before copying the resources: a
+    // checkout afterwards would collide with a version the branch already
+    // holds, and with the payload already written onto the default branch.
+    if (branch && !reuse) await prepareExplicitBranch(localConfig.repo.localPath, branch);
+
     for (const item of items) {
       const handler = getHandler(item.type);
       await handler.pushItem(item, teamConfig, localConfig);
@@ -922,12 +940,20 @@ async function pushGroup(args: {
 
     const base = headCommit ?? undefined;
 
+    // An explicit --branch names the destination only for a group with no open
+    // PR to reuse; a reuse group keeps its recorded branch.
+    const pushOptions = reuse
+      ? { reuseBranch: true }
+      : branch
+        ? { reuseBranch: false, explicitBranch: true }
+        : { reuseBranch: false };
+
     const hasChanges = await pushRepoBranch(
       localConfig.repo.localPath,
       commitMsg,
       gitFiles,
       branchName,
-      { reuseBranch: Boolean(reuse) },
+      pushOptions,
     );
 
     // pushRepoBranch committed (or deleted the branch) — working tree is
@@ -981,6 +1007,7 @@ async function pushGroup(args: {
         branchName,
         commitMsg,
         `Pushed ${items.length} resource(s):\n${items.map((i) => `- [${i.type}] ${i.name}`).join('\n')}`,
+        { reuseExisting: branch !== undefined },
       );
 
       if (!prUrl) {
@@ -1061,6 +1088,41 @@ async function validateWorkflows(localConfig: LocalConfig, dryRun: boolean): Pro
   }
 }
 
+/**
+ * Why `--branch` may not use `branch` at `localPath`, or null. The default
+ * branch would skip review. In self mode every local branch is the member's,
+ * so one holding a commit origin does not would publish their work too.
+ */
+export async function explicitBranchRefusal(
+  localPath: string,
+  branch: string,
+  selfMode: boolean,
+): Promise<string | null> {
+  const defaultBranch = await getDefaultBranch(localPath);
+
+  if (branch === defaultBranch) {
+    return `Refusing to push to "${branch}": it is the team repo's default branch. Choose a destination branch for review.`;
+  }
+
+  if (!selfMode) return null;
+  const git = createGit(localPath);
+  const localRef = `refs/heads/${branch}`;
+  const exists = await git.raw(['show-ref', '--verify', '--quiet', localRef]).then(() => true, () => false);
+
+  if (!exists) return null;
+
+  const ahead = await git.raw(['rev-list', '--count', localRef, '--not', '--remotes=origin'])
+    .then((out) => Number.parseInt(out.trim(), 10), () => Number.NaN);
+
+  if (!Number.isFinite(ahead)) {
+    return `Refusing to push to "${branch}": could not tell whether it holds commits origin does not. Choose another --branch.`;
+  }
+
+  return ahead > 0
+    ? `Refusing to push to "${branch}": it has ${ahead} commit(s) not on origin, which are the member's. Choose another --branch, or push them yourself first.`
+    : null;
+}
+
 export async function push(
   options: GlobalOptions & { all?: boolean; role?: string; project?: string; shared?: boolean; branch?: string; carried?: string[] },
   /**
@@ -1093,6 +1155,21 @@ export async function push(
   }
 
   assertNotReadOnly(localConfig, 'teamai push');
+
+  if (options.branch) {
+    const refusal = await explicitBranchRefusal(
+      localConfig.repo.localPath,
+      options.branch,
+      isSelfMode(localConfig),
+    );
+
+    if (refusal !== null) {
+      log.error(refusal);
+      process.exitCode = 1;
+
+      return;
+    }
+  }
 
   // --project is a destination override expressed as a logical project. Each
   // resource type then resolves from its OWN axis in manifest/projects.yaml —
@@ -1241,7 +1318,7 @@ async function pendingSelfTeamConfig(localConfig: LocalConfig): Promise<string |
   const relativeConfigPath = path.relative(businessRoot, activeConfigPath).split(path.sep).join('/');
   const committed = await getFileContentAtRev(businessRoot, 'HEAD', relativeConfigPath);
 
-  return committed === null || committed.toString() !== activeConfig ? activeConfig : null;
+  return committed === null || committed.toString().replace(/\r\n/g, '\n') !== activeConfig.replace(/\r\n/g, '\n') ? activeConfig : null;
 }
 
 /**
@@ -1563,13 +1640,16 @@ async function pushCore(
         git.status(),
       ]);
 
-      if (workingContent !== null && (committed === null || committed.toString() !== workingContent)) {
+      const originalConfig = committed?.toString() ?? null;
+      const configBytesChanged = workingContent !== null && originalConfig !== workingContent;
+
+      if (configBytesChanged && originalConfig?.replace(/\r\n/g, '\n') !== workingContent.replace(/\r\n/g, '\n')) {
         pendingTeamConfig = workingContent;
       }
 
       const modeChangedPaths = new Set<string>();
 
-      if (pendingTeamConfig !== null && await hasGitModeChange(git, 'teamai.yaml')) {
+      if (configBytesChanged && await hasGitModeChange(git, 'teamai.yaml')) {
         modeChangedPaths.add('teamai.yaml');
       }
 
@@ -1607,7 +1687,7 @@ async function pushCore(
 
       const unsafeDirtyPaths = collectUnsafeDirtyPaths(
         status,
-        pendingTeamConfig,
+        configBytesChanged && !indexedPaths.has('teamai.yaml') ? workingContent : pendingTeamConfig,
         modeChangedPaths,
         new Set(pendingEnvFiles.keys()),
       );
@@ -1622,18 +1702,38 @@ async function pushCore(
         return;
       }
 
+      const originalHead = options.branch && pendingTeamConfig !== null ? await git.revparse(['HEAD']) : null;
+
       try {
         await resetToCleanMaster(git, repoPath);
         await pullRepo(repoPath);
-      } finally {
-        // Unlike teamai.yaml, nothing later in the run holds these edits, so
-        // they go back even when the refresh fails after reset --hard.
-        lostEnvFiles = await restorePendingEnvFiles();
-      }
 
-      if (pendingTeamConfig !== null) {
-        // Re-apply the TeamAI-owned config edit after refreshing the default branch.
-        await writeFile(yamlPath, pendingTeamConfig);
+        if (originalHead !== null && pendingTeamConfig !== null) {
+          try {
+            const refreshed = await readFileAtRev(repoPath, 'HEAD', 'teamai.yaml');
+            const refreshedConfig = 'text' in refreshed ? refreshed.text : null;
+            pendingTeamConfig = mergeTeamConfig(originalConfig, pendingTeamConfig, refreshedConfig);
+          } catch (error) {
+            process.exitCode = 1;
+
+            // Keep the edit on the commit it was made against so a retry sees the same change.
+            if (status.current && (await git.revparse(['--abbrev-ref', 'HEAD'])) !== status.current) {
+              await git.checkout([status.current]);
+            } else {
+              await git.reset(['--keep', originalHead]);
+            }
+
+            pullSpin.fail(`Cannot apply teamai.yaml to the updated default branch: ${error instanceof Error ? error.message : String(error)} Reapply the edit on the updated config before pushing.`);
+
+            return;
+          }
+        }
+      } finally {
+        lostEnvFiles = await restorePendingEnvFiles();
+
+        if (pendingTeamConfig !== null) await writeFile(yamlPath, pendingTeamConfig);
+
+        if (lostEnvFiles.length > 0) reportLostEnvFiles(lostEnvFiles);
       }
 
       pullSpin.succeed('Up to date');
@@ -1642,11 +1742,7 @@ async function pushCore(
       pullSpin.warn(`Pull failed: ${e instanceof Error ? e.message : String(e)}`);
     }
 
-    if (lostEnvFiles.length > 0) {
-      reportLostEnvFiles(lostEnvFiles);
-
-      return;
-    }
+    if (lostEnvFiles.length > 0) return;
   }
 
   // Validate the refreshed checkout, not the stale local clone. A pull can
@@ -2810,13 +2906,19 @@ async function pushTeamConfigOnly(
   const pushSpin = (await spinner('Pushing team config...')).start();
   const branchName = options.branch ?? await unusedBranchName(localConfig.repo.localPath, localConfig.username);
   const commitMsg = `[teamai] Update team config from ${localConfig.username}`;
+  const pushOptions = options.branch ? { explicitBranch: true } : undefined;
 
   try {
+    // The config edit is already in the working tree; preparation carries it
+    // across the checkout to an existing destination.
+    if (options.branch) await prepareExplicitBranch(localConfig.repo.localPath, branchName);
+
     const hasChanges = await pushRepoBranch(
       localConfig.repo.localPath,
       commitMsg,
       ['teamai.yaml'],
       branchName,
+      pushOptions,
     );
 
     if (!hasChanges) {
@@ -2833,6 +2935,7 @@ async function pushTeamConfigOnly(
       branchName,
       commitMsg,
       'Updated team config (teamai.yaml)',
+      { reuseExisting: options.branch !== undefined },
     );
 
     if (!prUrl) {
