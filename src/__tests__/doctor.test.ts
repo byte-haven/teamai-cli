@@ -38,7 +38,7 @@ vi.mock('../utils/fs.js', async (importOriginal) => ({
     symlinkTarget: vi.fn(async (p: string) => p),
 }));
 
-vi.mock('../utils/logger.js', () => ({
+vi.mock('@teamai/shared/log', () => ({
     log: {
         info: vi.fn(),
         success: vi.fn(),
@@ -119,6 +119,7 @@ const mockTeamConfig = {
     toolPaths: {
         claude: { settings: '.claude/settings.json', skills: '.claude/skills' },
     },
+    sharing: { skills: {} },
 };
 
 // Build a settings content that contains all subcommands
@@ -173,7 +174,7 @@ describe('doctor — hook checks', () => {
     it('should pass when all subcommands are present in settings', async () => {
         mockedLoadTeamConfig.mockResolvedValue({
             ...mockTeamConfig,
-            sharing: { env: { injectShellProfile: false } },
+            sharing: { env: { injectShellProfile: false }, skills: {} },
         });
         const allPassed = await doctor({});
 
@@ -286,7 +287,7 @@ describe('doctor — hook checks', () => {
         });
         mockedLoadTeamConfig.mockResolvedValue({
             ...mockTeamConfig,
-            sharing: { env: { injectShellProfile: false } },
+            sharing: { env: { injectShellProfile: false }, skills: {} },
             toolPaths: {
                 copilot: {
                     hooks: '.github/hooks/teamai.json',
@@ -325,7 +326,7 @@ describe('doctor — hook checks', () => {
         });
         mockedLoadTeamConfig.mockResolvedValue({
             ...mockTeamConfig,
-            sharing: { env: { injectShellProfile: false } },
+            sharing: { env: { injectShellProfile: false }, skills: {} },
             toolPaths: {
                 copilot: { hooks: '.github/hooks/teamai.json', userScope: { hooks: 'hooks/teamai.json' } },
             },
@@ -354,7 +355,7 @@ describe('doctor — hook checks', () => {
         });
         mockedLoadTeamConfig.mockResolvedValue({
             ...mockTeamConfig,
-            sharing: { env: { injectShellProfile: false } },
+            sharing: { env: { injectShellProfile: false }, skills: {} },
             toolPaths: {
                 copilot: {
                     hooks: '.github/hooks/teamai.json',
@@ -390,7 +391,7 @@ describe('doctor — hook checks', () => {
         });
         mockedLoadTeamConfig.mockResolvedValue({
             ...mockTeamConfig,
-            sharing: { env: { injectShellProfile: false } },
+            sharing: { env: { injectShellProfile: false }, skills: {} },
             toolPaths: {
                 copilot: { hooks: '.github/hooks/teamai.json' },
             },
@@ -423,7 +424,7 @@ describe('doctor — hook checks', () => {
         });
         mockedLoadTeamConfig.mockResolvedValue({
             ...mockTeamConfig,
-            sharing: { env: { injectShellProfile: false } },
+            sharing: { env: { injectShellProfile: false }, skills: {} },
             toolPaths: {
                 codex: { skills: '.codex/skills' },
             },
@@ -456,7 +457,7 @@ describe('doctor — hook checks', () => {
     it('should pass env check when injectShellProfile is false', async () => {
         mockedLoadTeamConfig.mockResolvedValue({
             ...mockTeamConfig,
-            sharing: { env: { injectShellProfile: false } },
+            sharing: { env: { injectShellProfile: false }, skills: {} },
         });
         mockedPathExists.mockImplementation(async (filePath: string) => {
             if (filePath.includes('env.sh')) return false;
@@ -535,12 +536,15 @@ describe('doctor — hook checks', () => {
             expect(mockedLog.info.mock.calls.some(([message]) => String(message).includes('hooks/list: boom'))).toBe(true);
         });
 
-        it('keeps the trust note when Codex cannot be asked', async () => {
-            mockedReadCodexHookTrust.mockResolvedValueOnce({ kind: 'unavailable', reason: 'codex not found on PATH' });
+        it.each([
+            'codex not found on PATH',
+            'acme-codex: its command is not accepted on this machine yet, so no Codex build of it runs; run teamai pull in a terminal to review and accept it',
+        ])('keeps the trust note, with why, when Codex cannot be asked: %s', async (reason) => {
+            mockedReadCodexHookTrust.mockResolvedValueOnce({ kind: 'unavailable', reason });
             await doctor({});
             expect(trustCheck()).toEqual([]);
             const infoLines = mockedLog.info.mock.calls.map((c) => String(c[0]));
-            expect(infoLines.some((msg) => msg.includes('review/trust') && msg.includes('Codex'))).toBe(true);
+            expect(infoLines.some((msg) => msg.includes('review/trust') && msg.includes('Codex') && msg.includes(reason))).toBe(true);
         });
 
         it('says nothing about Codex trust when teamai wrote no Codex hook', async () => {
@@ -639,7 +643,7 @@ describe('doctor — hook checks', () => {
         });
         mockedLoadTeamConfig.mockResolvedValue({
             ...mockTeamConfig,
-            sharing: { env: { injectShellProfile: false } },
+            sharing: { env: { injectShellProfile: false }, skills: {} },
             toolPaths: {
                 claude: { settings: '.claude/settings.json', skills: '.claude/skills' },
                 codex: { settings: '.codex/hooks.json', skills: '.codex/skills' },
@@ -668,7 +672,7 @@ describe('doctor — JSON report', () => {
     it('emits a single JSON object carrying every check', async () => {
         mockedLoadTeamConfig.mockResolvedValue({
             ...mockTeamConfig,
-            sharing: { env: { injectShellProfile: false } },
+            sharing: { env: { injectShellProfile: false }, skills: {} },
         });
 
         const allPassed = await doctor({ json: true });
@@ -1319,7 +1323,7 @@ describe('buildChecks — a tool enabled but not installed', () => {
         mockedLoadTeamConfig.mockResolvedValue({
             ...mockTeamConfig,
             toolPaths: twoToolPaths,
-            sharing: { env: { injectShellProfile: false } },
+            sharing: { env: { injectShellProfile: false }, skills: {} },
         });
         onlyCodexMissing();
 
