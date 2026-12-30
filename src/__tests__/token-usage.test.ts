@@ -30,10 +30,12 @@ describe('readTokenUsage: claude-jsonl', () => {
     const usage = { input_tokens: 12, output_tokens: 840, cache_read_input_tokens: 48_210, cache_creation_input_tokens: 1_930 };
     const file = transcript([
       { type: 'user', message: { content: 'fix the flaky retry test' } },
+      claudeTurn('a', 'claude-opus-5-5', {}),
       claudeTurn('a', 'claude-opus-5-5', usage),
       // Claude Code repeats the turn's usage on each content block.
       claudeTurn('a', 'claude-opus-5-5', usage),
       claudeTurn('b', 'claude-haiku-5-5', { input_tokens: 3, output_tokens: 60 }),
+      claudeTurn('c', 'claude-haiku-5-5', { input_tokens: 0, output_tokens: 0 }),
     ]);
 
     const reading = await readTokenUsage('claude-jsonl', { transcriptPath: file, sessionId: 's-1' });
@@ -42,9 +44,10 @@ describe('readTokenUsage: claude-jsonl', () => {
     expect(reading.requests.map(({ model, tokens, speed }) => ({ model, tokens, speed }))).toEqual([
       { model: 'claude-opus-5-5', tokens: { input: 12, output: 840, cacheRead: 48_210, cacheCreation: 1_930 }, speed: 'standard' },
       { model: 'claude-haiku-5-5', tokens: { input: 3, output: 60, cacheRead: 0, cacheCreation: 0 }, speed: 'standard' },
+      { model: 'claude-haiku-5-5', tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 }, speed: 'standard' },
     ]);
     expect(reading.requests[0].timestamp).toBe('2026-10-30T09:15:02.118Z');
-    expect(new Set(reading.requests.map((request) => request.key)).size).toBe(2);
+    expect(new Set(reading.requests.map((request) => request.key)).size).toBe(3);
   });
 
   it('records fast mode and the cost Claude Code reported', async () => {
@@ -390,7 +393,7 @@ describe.skipIf(!HAS_SQLITE3)('readTokenUsage: opencode-db', () => {
   it('reads the session\'s assistant messages from opencode.db, both message tables', async () => {
     const data = path.join(dir, 'opencode');
     fs.mkdirSync(data, { recursive: true });
-    const v1 = { role: 'assistant', modelID: 'claude-sonnet-5-5', providerID: 'anthropic', cost: 0.0213, time: { created: 1_793_000_000_000 }, tokens: { input: 1_200, output: 300, reasoning: 100, cache: { read: 40_000, write: 2_000 } } };
+    const v1 = { role: 'assistant', modelID: 'claude-sonnet-5-5', providerID: 'anthropic', cost: 0.0213, time: { created: 1e18 }, tokens: { input: 1_200, output: 300, reasoning: 100, cache: { read: 40_000, write: 2_000 } } };
     // OpenCode 2.1 keeps the role in the row's type, not in its data.
     const v2 = { agent: 'build', model: { id: 'big-pickle', providerID: 'opencode' }, finish: 'stop', cost: 0, time: { created: 1_793_000_060_000 }, tokens: { input: 17_835, output: 87, reasoning: 229, cache: { read: 1_941, write: 0 } } };
     const sql = [
@@ -409,6 +412,7 @@ describe.skipIf(!HAS_SQLITE3)('readTokenUsage: opencode-db', () => {
     process.env.XDG_DATA_HOME = dir;
     try {
       const reading = await readTokenUsage('opencode-db', { sessionId: 'ses_7Hq2', settled: true });
+      expect(reading.requests.map(({ timestamp }) => timestamp)).toEqual(['', '2026-10-26T07:34:20.000Z']);
       expect(reading.requests.map(({ key, model, tokens, reportedCostMicros }) => ({ key, model, tokens, reportedCostMicros }))).toEqual([
         // Reasoning tokens are billed as output and OpenCode keeps them apart.
         { key: 'msg_a', model: 'claude-sonnet-5-5', tokens: { input: 1_200, output: 400, cacheRead: 40_000, cacheCreation: 2_000 }, reportedCostMicros: 21_300 },
